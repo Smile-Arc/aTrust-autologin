@@ -1,0 +1,10 @@
+# 运行图形配置界面所需（主监听程序 atrust_autologin.py 零第三方依赖）
+customtkinter>=6.0.0
+
+# 可选：生成图标（build/gen_icon.py）
+Pillow>=10.0
+svglib>=1.5
+reportlab>=4.0
+
+# 可选：打包为 exe
+pyinstaller>=6.0

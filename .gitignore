@@ -1,0 +1,27 @@
+# 运行期配置（含账号密码），不要提交
+config.json
+*.pid
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller 构建产物
+dist/
+build/work/
+build/dist/
+build/*.spec
+build/*.toc
+build/portable-test/
+
+# 打包产物
+*.zip
+atrust-autologin-portable/
+
+# 临时/调试文件
+dbg_out.txt
+gui_layout_dbg.log
+gui_hang_dump.log
