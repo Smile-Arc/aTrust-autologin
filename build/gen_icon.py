@@ -2,7 +2,7 @@
 """v1.2.0 新图标：Tabler Icons (MIT) shield-check-filled 白色 glyph
 叠在渐变圆角底上，生成多尺寸 ICO + 256px PNG（GUI 窗口图标用）。"""
 import io
-import urllib.request
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
@@ -41,7 +41,8 @@ img = Image.alpha_composite(img, Image.composite(hl, Image.new("RGBA", (BIG, BIG
 
 # 3) 白色盾牌 glyph（Tabler shield-check-filled，MIT；api.iconify.design 对 urllib 无 UA 返回 403，
 #    改用 curl 预下载到本地的 shield_white.svg）
-SVG_PATH = "shield_white.svg"
+BUILD = Path(__file__).resolve().parent
+SVG_PATH = BUILD / "shield_white.svg"
 with open(SVG_PATH, "rb") as f:
     raw = f.read()
 from svglib.svglib import svg2rlg
@@ -61,9 +62,9 @@ img.alpha_composite(glyph, ((BIG - gw) // 2, (BIG - gh) // 2))
 
 # 4) 缩到 256（高质量）再出多尺寸
 base = img.resize((256, 256), Image.LANCZOS)
-base.save("app_icon_256.png")
+base.save(BUILD / "app_icon_256.png")
 sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-base.save("app_icon.ico", sizes=sizes)
+base.save(BUILD / "app_icon.ico", sizes=sizes)
 import os
-print("app_icon.ico:", os.path.getsize("app_icon.ico"), "bytes")
-print("app_icon_256.png:", os.path.getsize("app_icon_256.png"), "bytes")
+print("app_icon.ico:", os.path.getsize(BUILD / "app_icon.ico"), "bytes")
+print("app_icon_256.png:", os.path.getsize(BUILD / "app_icon_256.png"), "bytes")

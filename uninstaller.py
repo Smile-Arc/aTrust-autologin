@@ -6,21 +6,24 @@ aTrust 自动登录助手 · 卸载程序（零第三方依赖，tkinter）
 静默模式：uninstall.exe /S   （不弹窗，全部移除，供脚本/测试使用）
 
 执行内容：
-1. 停止后台监听（先 --stop 优雅清理，再按进程名兜底）
+1. 核验程序路径后停止本安装目录内的后台监听和配置器
 2. 删除 HKCU Run 开机自启项、Uninstall 注册表项（从「应用和功能」消失）
 3. 删除桌面 / 开始菜单快捷方式（含旧便携版的自启快捷方式）
 4. 删除程序文件；config.json（含账号密码）默认一并删除，可勾选保留
-5. 退出后由 cmd 延迟清场，连 uninstall.exe 自身和安装目录一起移除
+5. 退出后延迟删除 uninstall.exe 自身，仅在目录已空时移除目录
 """
 import os
+import base64
 import queue
 import subprocess
 import sys
 import threading
-import time
+import tempfile
 import tkinter as tk
 from tkinter import ttk, messagebox
 import winreg
+
+from process_control import stop_processes_in_directory
 
 APP_NAME = "aTrust 自动登录助手"
 APP_VERSION = "1.2.0"
@@ -31,6 +34,22 @@ RUN_VALUE_NAME = "aTrustAutoLogin"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 KEEP_SELF = "uninstall.exe"
+OWNED_FILES = (
+    "atrust_autologin.exe", "config_gui.exe", "config_cli.exe",
+    "atrust.pid", "atrust.pid.identity", "config_gui.pid", "atrust.log", "atrust.log.1",
+)
+
+
+def installation_target():
+    """卸载仅针对打包的安装目录；源码运行绝不能指向 Python 目录。"""
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("源码模式不执行卸载；请运行安装目录中的 uninstall.exe。")
+    if os.path.basename(sys.executable).lower() != KEEP_SELF:
+        raise RuntimeError("卸载程序名称无效，拒绝执行。")
+    target = os.path.dirname(os.path.realpath(sys.executable))
+    if os.path.dirname(target) == target:
+        raise RuntimeError("不能以磁盘根目录作为卸载目录。")
+    return target
 
 
 def is_silent():
@@ -52,26 +71,11 @@ def shell_folder(name):
 
 
 def stop_all(target, progress=None):
-    """停掉监听与配置界面（不碰 uninstall.exe 自己）"""
+    """只停本安装目录的程序，不执行其中程序或全局按名称结束。"""
     if progress:
         progress(5, "停止正在运行的后台监听…")
-    exe = os.path.join(target, "atrust_autologin.exe")
-    try:
-        si = subprocess.STARTUPINFO()
-        si.dwFlags = subprocess.STARTF_USESTDHANDLES     # 空句柄 → 输出进 atrust.log
-        if os.path.exists(exe):
-            subprocess.Popen([exe, "--stop"], cwd=target, startupinfo=si,
-                             creationflags=0x00000008 | 0x00000200,
-                             close_fds=True).wait(timeout=20)
-    except Exception:
-        pass
-    for name in ("atrust_autologin.exe", "config_gui.exe", "config_cli.exe"):
-        try:
-            subprocess.run(["taskkill", "/IM", name, "/F"],
-                           creationflags=CREATE_NO_WINDOW, capture_output=True, timeout=30)
-        except Exception:
-            pass
-    time.sleep(0.5)
+    stop_processes_in_directory(target,
+                                ("atrust_autologin.exe", "config_gui.exe", "config_cli.exe"))
 
 
 def cleanup_registry(progress=None):
@@ -109,43 +113,38 @@ def cleanup_shortcuts(target, progress=None):
 def remove_files(target, delete_config, progress=None):
     if progress:
         progress(65, "删除程序文件…")
-    for name in os.listdir(target):
+    names = OWNED_FILES + (("config.json",) if delete_config else ())
+    for name in names:
         p = os.path.join(target, name)
-        if not os.path.isfile(p):
-            continue                      # 目录交给最后的整体清场
-        if name == KEEP_SELF:
-            continue                      # 自身等退出后由 cmd 清场
-        if name == "config.json" and not delete_config:
-            continue
         try:
             os.remove(p)
-        except OSError:
+        except FileNotFoundError:
             pass
 
 
 def self_sweep(target):
-    """本进程退出后延迟删除整个安装目录（含 uninstall.exe 自身）。
-
-    刚退出的 exe 可能被杀软/系统短暂锁定，单次 rmdir 经常赶不上，
-    所以用临时 bat 循环重试约 12 秒；目录删完后再删除 bat 自身。"""
-    bat = os.path.join(os.environ.get("TEMP", os.path.expanduser("~")),
-                       "atrust_uninstall_sweep.bat")
-    try:
-        with open(bat, "w", encoding="gbk", errors="replace") as f:
-            f.write("@echo off\r\n")
-            f.write("for /l %%i in (1,1,12) do (\r\n")
-            f.write("  ping -n 2 127.0.0.1 > nul\r\n")
-            f.write('  rmdir /s /q "%s"\r\n' % target)
-            f.write(")\r\n")
-            f.write('del "%~f0"\r\n')
-        subprocess.Popen(["cmd", "/c", bat],
-                         creationflags=CREATE_NO_WINDOW | 0x00000008,
-                         close_fds=True)
-    except Exception:
-        pass
+    """等待自身退出后只删除自身，并尝试删除空目录；不递归清理。"""
+    quote = lambda value: "'" + value.replace("'", "''") + "'"
+    own_exe = os.path.join(target, KEEP_SELF)
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "try { Wait-Process -Id %d -Timeout 300 -ErrorAction Stop } "
+        "catch { if (Get-Process -Id %d -ErrorAction SilentlyContinue) { exit 1 } };"
+        "for ($attempt=0; $attempt -lt 12; $attempt++) {"
+        "try { Remove-Item -LiteralPath %s -Force -ErrorAction Stop; break } "
+        "catch { Start-Sleep -Seconds 1 } };"
+        "try { [System.IO.Directory]::Delete(%s, $false) } catch {}"
+    ) % (os.getpid(), os.getpid(), quote(own_exe), quote(target))
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                     cwd=tempfile.gettempdir(),
+                     creationflags=CREATE_NO_WINDOW | 0x00000008, close_fds=True)
 
 
 def do_uninstall(target, delete_config, progress=None):
+    expected = installation_target()
+    if os.path.normcase(os.path.realpath(target)) != os.path.normcase(expected):
+        raise RuntimeError("卸载目标与当前卸载程序目录不一致。")
     stop_all(target, progress)
     cleanup_registry(progress)
     cleanup_shortcuts(target, progress)
@@ -161,8 +160,8 @@ def do_uninstall(target, delete_config, progress=None):
 
 def uninstall_silent():
     """静默卸载：全部移除（含 config.json）。退出码 0=成功"""
-    target = os.path.dirname(os.path.abspath(sys.executable))
     try:
+        target = installation_target()
         do_uninstall(target, delete_config=True)
         return 0
     except Exception:
@@ -176,7 +175,7 @@ class Dialog:
 
     def __init__(self, root):
         self.root = root
-        self.target = os.path.dirname(os.path.abspath(sys.executable))
+        self.target = installation_target()
         self.delete_config = tk.BooleanVar(value=True)
         self.msg_queue = queue.Queue()
 
@@ -210,11 +209,12 @@ class Dialog:
                                "确定要卸载 %s 吗？\n\n安装目录：%s"
                                % (APP_NAME, self.target)):
             self.btn.configure(state="disabled")
-            threading.Thread(target=self._worker, daemon=True).start()
+            delete_config = bool(self.delete_config.get())
+            threading.Thread(target=self._worker, args=(delete_config,), daemon=True).start()
 
-    def _worker(self):
+    def _worker(self, delete_config):
         try:
-            do_uninstall(self.target, bool(self.delete_config.get()),
+            do_uninstall(self.target, delete_config,
                          lambda p, m: self.msg_queue.put(("p", p, m)))
             self.msg_queue.put(("done", None, None))
         except Exception as e:
@@ -247,6 +247,9 @@ class Dialog:
 
 
 def main():
+    if not getattr(sys, "frozen", False):
+        print("源码模式不执行卸载；请运行安装目录中的 uninstall.exe。")
+        return 1
     if is_silent():
         sys.exit(uninstall_silent())
     root = tk.Tk()
@@ -259,4 +262,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

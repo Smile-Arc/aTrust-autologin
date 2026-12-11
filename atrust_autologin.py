@@ -22,6 +22,12 @@ import atexit
 import threading
 import ctypes
 import ctypes.wintypes as wt
+import copy
+import getpass
+
+from config_store import (ConfigError, CredentialError, read_config, save_config,
+                          get_password as _stored_password)
+from listener_identity import write_identity, matches_identity, remove_identity
 
 # 本文件【零第三方依赖】：不使用 pyautogui / pywin32 / pyperclip / Pillow，
 # 所有功能都用 ctypes 直调 Windows API + 标准库实现。
@@ -126,6 +132,25 @@ _USER32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 _USER32.GetWindowThreadProcessId.restype = wt.DWORD
 _USER32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 _USER32.GetClientRect.restype = wt.BOOL
+_USER32.GetForegroundWindow.argtypes = []
+_USER32.GetForegroundWindow.restype = wt.HWND
+_USER32.SetForegroundWindow.argtypes = [wt.HWND]
+_USER32.SetForegroundWindow.restype = wt.BOOL
+_USER32.WindowFromPoint.argtypes = [wt.POINT]
+_USER32.WindowFromPoint.restype = wt.HWND
+_USER32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+_USER32.GetAncestor.restype = wt.HWND
+_KERNEL32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_KERNEL32.OpenProcess.restype = wt.HANDLE
+_KERNEL32.CloseHandle.argtypes = [wt.HANDLE]
+_KERNEL32.CloseHandle.restype = wt.BOOL
+_KERNEL32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD,
+                                              wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+_KERNEL32.QueryFullProcessImageNameW.restype = wt.BOOL
+_KERNEL32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+_KERNEL32.TerminateProcess.restype = wt.BOOL
+_KERNEL32.GetModuleFileNameW.argtypes = [wt.HMODULE, wt.LPWSTR, wt.DWORD]
+_KERNEL32.GetModuleFileNameW.restype = wt.DWORD
 
 _USER32.GetDC.restype = _C_VOIDP
 _USER32.GetDC.argtypes = [wt.HWND]
@@ -214,24 +239,35 @@ def screen_pixel(x, y):
 
 def mouse_click(x, y):
     """在屏幕坐标 (x, y) 处点击一次左键"""
-    _USER32.SetCursorPos(int(x), int(y))
+    if not _USER32.SetCursorPos(int(x), int(y)):
+        return False
     time.sleep(0.02)
-    _USER32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    time.sleep(0.02)
-    _USER32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    # Use SendInput so a blocked/partial injection is observable by the caller.
+    items = (INPUT * 2)()
+    items[0].type = INPUT_MOUSE
+    items[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN
+    items[1].type = INPUT_MOUSE
+    items[1].mi.dwFlags = MOUSEEVENTF_LEFTUP
+    return _send_input(items)
 
 
 def send_keys(*vks):
     """按下并释放一组虚拟键码，如 send_keys(VK_CONTROL, VK_A) = Ctrl+A"""
-    for vk in vks:
-        _USER32.keybd_event(int(vk), 0, 0, 0)
-    for vk in reversed(vks):
-        _USER32.keybd_event(int(vk), 0, KEYEVENTF_KEYUP, 0)
+    items = (INPUT * (len(vks) * 2))()
+    for i, vk in enumerate(vks):
+        items[i].type = INPUT_KEYBOARD
+        items[i].ki.wVk = int(vk)
+    for i, vk in enumerate(reversed(vks), len(vks)):
+        items[i].type = INPUT_KEYBOARD
+        items[i].ki.wVk = int(vk)
+        items[i].ki.dwFlags = KEYEVENTF_KEYUP
+    return _send_input(items)
 
 
-# SendInput 用的结构体。剪贴板不可用时（被安全软件拦截、远程桌面会话等），
-# 靠它按 Unicode 逐字符输入，保证中文/特殊符号密码依然能填进去。
+# SendInput 用的结构体。凭据始终直接按 Unicode 逐字符输入，避免进入剪贴板
+# 历史或同步服务；代理对和特殊符号也会按完整 UTF-16 码元发送。
 INPUT_KEYBOARD = 1
+INPUT_MOUSE = 0
 KEYEVENTF_UNICODE = 0x0004
 
 
@@ -259,25 +295,33 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wt.DWORD), ("u", _INPUTUNION)]
 
 
+_USER32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+_USER32.SendInput.restype = wt.UINT
+
+
+def _send_input(items):
+    """部分注入或 UIPI 拒绝均算失败，调用方不得继续提交错误凭据。"""
+    return _USER32.SendInput(len(items), items, ctypes.sizeof(INPUT)) == len(items)
+
+
 def type_unicode(text):
-    """用 SendInput 以 Unicode 方式逐字符输入（剪贴板不可用时的回退方案）"""
+    """直接注入 UTF-16 码元；凭据不经过剪贴板历史或云同步。"""
     try:
-        n = len(text) * 2
+        encoded = text.encode("utf-16-le")
+        units = [int.from_bytes(encoded[i:i + 2], "little")
+                 for i in range(0, len(encoded), 2)]
+        n = len(units) * 2
         if n == 0:
             return True
         items = (INPUT * n)()
-        for i, ch in enumerate(text):
-            code = ord(ch)
-            if code > 0xFFFF:      # BMP 外字符（如 emoji）无法用单个 WORD 表示
-                continue
+        for i, code in enumerate(units):
             items[i * 2].type = INPUT_KEYBOARD
             items[i * 2].ki.wScan = code
             items[i * 2].ki.dwFlags = KEYEVENTF_UNICODE
             items[i * 2 + 1].type = INPUT_KEYBOARD
             items[i * 2 + 1].ki.wScan = code
             items[i * 2 + 1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-        _USER32.SendInput(n, ctypes.byref(items), ctypes.sizeof(INPUT))
-        return True
+        return _send_input(items)
     except Exception:
         return False
 
@@ -437,9 +481,10 @@ def write_pid():
     try:
         with open(PID_FILE, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
+        write_identity(PID_FILE, os.getpid())
         atexit.register(remove_pid)
-    except Exception:
-        pass
+    except OSError:
+        log("监听进程身份记录写入失败，源码模式可能需要手动停止")
 
 
 def remove_pid():
@@ -448,6 +493,7 @@ def remove_pid():
             with open(PID_FILE, "r", encoding="utf-8") as f:
                 if f.read().strip() == str(os.getpid()):
                     os.remove(PID_FILE)
+                    remove_identity(PID_FILE, os.getpid())
     except Exception:
         pass
 
@@ -467,13 +513,17 @@ WAIT_TIMEOUT = 0x00000102
 
 DEFAULT_CONFIG = {
     "username": "",
-    # 建议用 `python atrust_autologin.py --encode 密码` 生成后填这里（仅本地防偷瞄，不是加密）
+    # 新配置由 GUI/CLI 以当前 Windows 用户的 DPAPI 保存，旧字段只用于兼容读取。
+    "password_dpapi": "",
     "password_b64": "",
     "password": "",
     "enabled": True,
     "trigger_delay": 0.8,        # 事件触发后延迟多久再操作（等窗口画完）
     "cooldown_after_login": 60,  # 点击登录后多少秒内不再重复操作
     "window_title_keyword": "aTrust",
+    "trusted_executable_path": "",  # 可选：aTrust 本体的绝对路径
+    # 不同版本的客户端使用 aTrust.exe 或 aTrustAgent.exe；空路径时仅允许这些名称。
+    "trusted_executable_names": ["atrust.exe", "atrustagent.exe"],
     # 只处理不小于该尺寸的窗口：aTrust 的托盘小窗/提示条标题也叫 aTrust（实测约 237x39），
     # 加尺寸门槛可避免误判。真正的登录窗约 1081x666。
     "min_client_size": [550, 300],
@@ -518,19 +568,23 @@ _config_cache = {"mtime": 0, "data": None}
 def load_config():
     """读取配置，文件变更时自动热更新"""
     try:
-        mtime = os.path.getmtime(CONFIG_PATH)
+        stat = os.stat(CONFIG_PATH)
+        mtime = (stat.st_mtime_ns, stat.st_size)
     except OSError:
-        return DEFAULT_CONFIG
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg["enabled"] = False
+        return cfg
     if _config_cache["data"] is not None and _config_cache["mtime"] == mtime:
         return _config_cache["data"]
     try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        log("配置文件读取失败: %s" % e)
-        return DEFAULT_CONFIG
-    merged = dict(DEFAULT_CONFIG)
-    merged.update({k: v for k, v in cfg.items() if k in DEFAULT_CONFIG})
+        merged = read_config(CONFIG_PATH, DEFAULT_CONFIG)
+    except (OSError, ConfigError) as e:
+        if _config_cache.get("failed_mtime") != mtime:
+            log("配置文件读取失败，已暂停自动登录；请修复配置: %s" % e)
+            _config_cache["failed_mtime"] = mtime
+        cfg = copy.deepcopy(_config_cache["data"] or DEFAULT_CONFIG)
+        cfg["enabled"] = False
+        return cfg
     _config_cache["mtime"] = mtime
     _config_cache["data"] = merged
     if _config_cache.get("loaded_once"):
@@ -582,7 +636,7 @@ def dump_startup_diag(cfg, args):
                            time.localtime(os.path.getmtime(CONFIG_PATH)))
     except Exception:
         exe, mt = "?", "?"
-    pw = ("已设(b64)" if cfg.get("password_b64")
+    pw = ("已设(DPAPI)" if cfg.get("password_dpapi") else "已设(b64)" if cfg.get("password_b64")
           else ("已设(明文)" if cfg.get("password") else "未设!!"))
     coords = cfg.get("coords", {}) or {}
     log("=" * 56)
@@ -616,12 +670,7 @@ def dump_startup_diag(cfg, args):
 
 
 def get_password(cfg):
-    if cfg.get("password_b64"):
-        try:
-            return base64.b64decode(cfg["password_b64"]).decode("utf-8")
-        except Exception:
-            log("password_b64 解码失败，请检查配置")
-    return cfg.get("password", "")
+    return _stored_password(cfg)
 
 
 # ---------------- 窗口工具 ----------------
@@ -816,13 +865,15 @@ def list_windows_by_keyword(keyword):
 
 def window_client_origin(hwnd):
     pt = wt.POINT(0, 0)
-    _USER32.ClientToScreen(hwnd, ctypes.byref(pt))
+    if not _USER32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        raise OSError("无法读取目标窗口坐标")
     return pt.x, pt.y
 
 
 def get_client_size(hwnd):
     rect = wt.RECT()
-    _USER32.GetClientRect(hwnd, ctypes.byref(rect))
+    if not _USER32.GetClientRect(hwnd, ctypes.byref(rect)):
+        raise OSError("无法读取目标窗口尺寸")
     return rect.right, rect.bottom
 
 
@@ -850,20 +901,53 @@ def activate_window(hwnd):
 # ---------------- 输入辅助 ----------------
 
 def paste_text(text):
-    """把文本填入当前焦点控件。
-
-    优先走剪贴板（快、且与输入法状态无关）；若剪贴板被安全软件/远程桌面
-    会话占用而写入失败，则回退到 SendInput 逐字符输入 Unicode。
-    """
-    old = clipboard_get()
-    if clipboard_set(text):
-        send_keys(VK_CONTROL, VK_V)
-        time.sleep(0.2)
-        if old:
-            clipboard_set(old)      # 尽量还原用户原本的剪贴板内容
-        return True
-    log("剪贴板写入失败，改用逐字符输入")
+    """兼容原调用接口，以 Unicode 注入文本，避免凭据进入剪贴板。"""
     return type_unicode(text)
+
+
+def trusted_window_process(hwnd, cfg):
+    """标题/颜色只识别界面；发送凭据前还必须验证进程映像。"""
+    pid = window_pid(hwnd)
+    path = _process_image_path(pid) if pid else ""
+    if not path:
+        return ""
+    expected = cfg.get("trusted_executable_path", "")
+    if expected:
+        return path if os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+            os.path.abspath(expected)) else ""
+    allowed = cfg.get("trusted_executable_names", ("atrust.exe", "atrustagent.exe"))
+    return path if os.path.basename(path).lower() in {
+        str(name).lower() for name in allowed
+    } else ""
+
+
+class LoginAborted(RuntimeError):
+    pass
+
+
+def _require_login_target(hwnd, cfg, pid, geometry, point=None):
+    """每个输入步骤前重新核验；任何查询失败均停止，不向未知窗口发凭据。"""
+    try:
+        if (not is_target_window(hwnd, cfg.get("window_title_keyword", "aTrust"),
+                                 cfg.get("min_client_size", [550, 300]))
+                or window_pid(hwnd) != pid or not trusted_window_process(hwnd, cfg)
+                or _USER32.GetForegroundWindow() != hwnd):
+            raise LoginAborted("目标窗口身份或前台焦点已变化")
+        if (window_client_origin(hwnd), get_client_size(hwnd)) != geometry:
+            raise LoginAborted("登录过程中窗口位置或尺寸已变化")
+        if point is not None:
+            x, y = point
+            ox, oy = geometry[0]
+            cw, ch = geometry[1]
+            if not (ox <= x < ox + cw and oy <= y < oy + ch):
+                raise LoginAborted("控件坐标超出目标窗口")
+            hit = _USER32.WindowFromPoint(wt.POINT(x, y))
+            if not hit or _USER32.GetAncestor(hit, 2) != hwnd:  # GA_ROOT
+                raise LoginAborted("控件被其他窗口遮挡")
+    except LoginAborted:
+        raise
+    except Exception:
+        raise LoginAborted("无法核验目标窗口，已停止输入") from None
 
 
 def scale_point(rel_xy, design_size, client_size):
@@ -1061,7 +1145,7 @@ def _screenshot_allowed(cfg):
     这里限制每秒截图次数，超限时本次定位直接放弃（下次事件再试，不影响功能）。
     """
     limit = max(1, int(cfg.get("max_screenshots_per_sec", 2)))
-    now = time.time()
+    now = time.monotonic()
     while _shot_stamps and now - _shot_stamps[0] > 1.0:
         _shot_stamps.pop(0)
     if len(_shot_stamps) >= limit:
@@ -1156,7 +1240,7 @@ def on_login_page(hwnd, cfg):
         return True
     if not auto:
         return False
-    now = time.time()
+    now = time.monotonic()
     if now - _expensive_fail_ts.get(hwnd, 0.0) < 10.0:
         return False                    # 刚复核失败过，10 秒内不再重复
     ok = expensive()
@@ -1170,6 +1254,12 @@ def on_login_page(hwnd, cfg):
 
 
 def do_login(hwnd, cfg):
+    if not cfg.get("enabled", True):
+        return False
+    if not trusted_window_process(hwnd, cfg):
+        log("登录中止：目标并非可核验的 aTrust.exe；如客户端名称不同，"
+            "请将 trusted_executable_path 设置为可信客户端的完整路径")
+        return False
     pw = get_password(cfg)
     if not cfg.get("username") or not pw:
         log("账号或密码未配置，跳过（请编辑 config.json）")
@@ -1187,11 +1277,6 @@ def do_login(hwnd, cfg):
            tuple(int(v) for v in pts["password"]),
            tuple(int(v) for v in pts["login_button"])))
 
-    def click_at(key):
-        x, y = pts[key]
-        mouse_click(ox + int(x), oy + int(y))
-        time.sleep(0.3)
-
     log("检测到登录页，开始自动登录（定位方式：%s）..." % source)
     activate_window(hwnd)
     time.sleep(0.5)
@@ -1199,32 +1284,40 @@ def do_login(hwnd, cfg):
     # 前台校验：模拟点击/输入只落在「当前前台窗口」上。若 aTrust 没能置前
     #（被其他窗口遮挡/系统拒绝置前），继续操作会把账号密码打进别的窗口
     # —— 09-09 用户实测：配置界面挡在登录页前，输入全部错位。
-    def _fg_is_target():
-        try:
-            return (_USER32.GetForegroundWindow() & 0xFFFFFFFF) == (hwnd & 0xFFFFFFFF)
-        except Exception:
-            return True      # 查不到前台就按原逻辑继续（保守兼容）
-
-    if not _fg_is_target():
+    if _USER32.GetForegroundWindow() != hwnd:
         activate_window(hwnd)
         time.sleep(0.5)
-    if not _fg_is_target():
-        log("登录中止：aTrust 窗口未能置到前台（可能被其他窗口遮挡），"
-            "为避免输入错位，本次放弃，等待下一次事件重试")
+    pid = window_pid(hwnd)
+    geometry = ((ox, oy), get_client_size(hwnd))
+
+    def guard(point=None):
+        _require_login_target(hwnd, cfg, pid, geometry, point)
+
+    def click_at(key, check_after=True):
+        x, y = pts[key]
+        point = (ox + int(x), oy + int(y))
+        guard(point)
+        if not mouse_click(*point):
+            raise LoginAborted("鼠标输入未被 Windows 接受，已取消后续操作")
+        time.sleep(0.3)
+        if check_after:
+            guard(point)
+
+    try:
+        for key, text in (("username", cfg["username"]), ("password", pw)):
+            click_at(key)
+            if not send_keys(VK_CONTROL, VK_A):
+                raise LoginAborted("选择输入内容失败（可能被 Windows 权限隔离拦截）")
+            guard()
+            if not paste_text(text):
+                raise LoginAborted("凭据输入未完整发送，已取消点击登录")
+            guard()
+        if cfg.get("click_checkbox"):
+            click_at("checkbox")
+        click_at("login_button", check_after=False)
+    except LoginAborted as e:
+        log("登录中止：%s；等待目标窗口重新激活后重试" % e)
         return False
-
-    click_at("username")
-    send_keys(VK_CONTROL, VK_A)      # 清空可能残留的旧账号
-    paste_text(cfg["username"])
-
-    click_at("password")
-    send_keys(VK_CONTROL, VK_A)
-    paste_text(pw)
-
-    if cfg.get("click_checkbox"):
-        click_at("checkbox")
-
-    click_at("login_button")
     log("已点击登录按钮")
     # 点击后 3 秒复查按钮像素：判断是否真的登进去了。
     # 实测教训（用户日志 09-09 21:26）：点了登录后 aTrust 页面反复弹回，
@@ -1237,7 +1330,8 @@ def do_login(hwnd, cfg):
             log("复查: 点击 3 秒后按钮像素=%s 仍像登录页 → 本次登录可能未成功"
                 "（密码错误/网络慢/页面变化，请留意后续事件与 aTrust 报错提示）" % (px2,))
         else:
-            log("复查: 点击 3 秒后按钮像素=%s → 已离开登录页" % (px2 or "窗口不可取色",))
+            log("复查: 点击 3 秒后按钮像素=%s → 未识别到登录按钮（不代表认证成功）"
+                % (px2 or "窗口不可取色",))
     except Exception:
         pass
     return True
@@ -1256,6 +1350,12 @@ _cooldown_logs = 0     # 本轮冷却期内已打印的"冷却期跳过"条数�
 _hook_refs = []        # 防止回调被 GC
 
 
+def _queue_event(hwnd):
+    """回调只排队；有界且立即去重，避免消息风暴堆积。"""
+    if hwnd and hwnd not in _pending and len(_pending) < 64:
+        _pending.append(hwnd)
+
+
 def _allow_detect(cfg):
     """检测限流：先过最小间隔，再过每分钟上限（熔断）。
 
@@ -1264,7 +1364,7 @@ def _allow_detect(cfg):
     并持续高频占用 GDI/GPU —— 这正是导致系统卡顿/显卡驱动超时的隐患。
     """
     global _last_detect_ts, _skipped
-    now = time.time()
+    now = time.monotonic()
     if now - _last_detect_ts < float(cfg.get("min_detect_interval", 2.0)):
         _skipped += 1
         return False
@@ -1284,7 +1384,9 @@ def _allow_detect(cfg):
 def handle_event(hwnd, cfg):
     """处理一次候选窗口：判断登录页 -> 登录"""
     global _last_login_ts, _cooldown_logs
-    now = time.time()
+    if not cfg.get("enabled", True):
+        return
+    now = time.monotonic()
     if now - _last_login_ts < cfg.get("cooldown_after_login", 60):
         # 冷却期跳过必须留痕：实测（09-09 用户日志）登录失败后 aTrust 会
         # 连续激活十几次，若静默丢弃，日志完全看不出"点了但没成功"。
@@ -1307,9 +1409,12 @@ def handle_event(hwnd, cfg):
         if hwnd not in _pending and _skipped <= 2:
             log("检测过于密集，%r 的检测请求已排队重试（合并保护中）"
                 % (window_text(hwnd) or "?"))
-        _pending.append(hwnd)
+        _queue_event(hwnd)
         return
     time.sleep(cfg.get("trigger_delay", 0.8))   # 等窗口绘制完成
+    if not is_target_window(hwnd, cfg.get("window_title_keyword", "aTrust"),
+                            cfg.get("min_client_size", [550, 300])):
+        return
     px = button_color_at(hwnd, cfg)
     if not on_login_page(hwnd, cfg):
         # 关键判定点，无论 verbose 一律留痕：远程排障最需要这行。
@@ -1322,10 +1427,12 @@ def handle_event(hwnd, cfg):
         return
     try:
         if do_login(hwnd, cfg):
-            _last_login_ts = time.time()
+            _last_login_ts = time.monotonic()
             _cooldown_logs = 0
+    except (ConfigError, CredentialError) as e:
+        log("自动登录已暂停，请重新保存凭据: %s" % e)
     except Exception as e:
-        log("自动登录过程出错: %s" % e)
+        log("自动登录过程出错（%s）；已停止本次操作" % type(e).__name__)
 
 
 def make_hook_proc():
@@ -1338,35 +1445,17 @@ def make_hook_proc():
         global _event_count
         if id_child != 0 or not hwnd:
             return
-        cfg = load_config()
+        cfg = _config_cache["data"] or DEFAULT_CONFIG
         if not cfg.get("enabled", True):
             return
         # 先做廉价的关键词过滤；标题含关键词但被尺寸/可见性门槛挡下的窗口
         # 也记一条日志（远程排障时需要知道"aTrust 窗口来过但被过滤了"）
         kw = cfg.get("window_title_keyword", "aTrust")
         title = window_text(hwnd) or ""
-        if kw not in title:
-            return
-        if not is_target_window(hwnd, kw,
-                                cfg.get("min_client_size", [600, 400])):
-            cw, ch = get_client_size(hwnd)
-            names = {EVENT_SYSTEM_FOREGROUND: "激活",
-                     EVENT_OBJECT_SHOW: "显示",
-                     EVENT_OBJECT_NAMECHANGE: "标题变化",
-                     EVENT_SYSTEM_DIALOGSTART: "对话框"}
-            log("事件[%s] %r 客户区=%dx%d → 未达门槛（min_client=%s），忽略"
-                % (names.get(event, hex(event)), title, cw, ch,
-                   cfg.get("min_client_size")))
+        if kw.lower() not in title.lower():
             return
         _event_count += 1
-        if cfg.get("verbose"):
-            names = {EVENT_SYSTEM_FOREGROUND: "窗口激活",
-                     EVENT_OBJECT_SHOW: "窗口显示",
-                     EVENT_OBJECT_NAMECHANGE: "标题变化",
-                     EVENT_SYSTEM_DIALOGSTART: "对话框弹出"}
-            log("事件: %s -> %s" % (names.get(event, hex(event)),
-                                    window_text(hwnd)))
-        _pending.append(hwnd)
+        _queue_event(hwnd)
 
     return WINEVENTHOOKPROC(proc)
 
@@ -1391,12 +1480,22 @@ def install_hooks(cfg=None):
         events.append(EVENT_OBJECT_SHOW)
 
     user32.SetWinEventHook.restype = wt.HANDLE
+    user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE,
+                                      type(proc), wt.DWORD, wt.DWORD, wt.DWORD]
+    user32.UnhookWinEvent.argtypes = [wt.HANDLE]
+    installed = []
     for event in events:
         h = user32.SetWinEventHook(
             event, event, None, proc,
             0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
         if h:
             _hook_refs.append(h)
+            installed.append(h)
+        else:
+            log("窗口事件钩子 0x%X 注册失败，系统错误=%d" % (event, ctypes.get_last_error()))
+    if not installed:
+        raise OSError("所有窗口事件钩子注册失败，监听未启动")
+    atexit.register(lambda: [user32.UnhookWinEvent(h) for h in installed])
     return proc
 
 
@@ -1465,13 +1564,21 @@ def _process_image_path(pid):
     return val
 
 
-def _terminate_pid(pid):
-    h = _KERNEL32.OpenProcess(0x0001, False, pid)   # PROCESS_TERMINATE
+def _terminate_pid(pid, expected_path):
+    # Query and stop through one handle; a reused PID cannot switch the target.
+    h = _KERNEL32.OpenProcess(0x1000 | 0x0001, False, pid)
     if not h:
         return False
-    ok = _KERNEL32.TerminateProcess(h, 0)
-    _KERNEL32.CloseHandle(h)
-    return bool(ok)
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wt.DWORD(len(buf))
+        if (not expected_path or not _KERNEL32.QueryFullProcessImageNameW(
+                h, 0, buf, ctypes.byref(size)) or os.path.normcase(buf.value)
+                != os.path.normcase(os.path.abspath(expected_path))):
+            return False
+        return bool(_KERNEL32.TerminateProcess(h, 0))
+    finally:
+        _KERNEL32.CloseHandle(h)
 
 
 def _enum_listener_pids(exclude_own_file=True):
@@ -1728,8 +1835,7 @@ def calibrate_mode(cfg):
         cfg["coords"][k] = v
     cfg["login_button_color"] = color
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        save_config(CONFIG_PATH, cfg)
         print("\n已写入 config.json（账号密码保持不变）")
         print("现在可以启动监听了。")
     except Exception as e:
@@ -1947,16 +2053,25 @@ def selftest_mode(cfg):
 
 
 def encode_helper():
-    text = " ".join(sys.argv[2:])
+    """Legacy migration helper without putting a password in argv/history."""
+    if len(sys.argv) > 2:
+        print("为避免密码进入命令行历史，请不要把密码作为参数传入；"
+              "请仅运行 --encode 后在隐藏提示中输入。")
+        return
+    try:
+        text = getpass.getpass("旧配置密码（仅用于生成迁移值，base64 不是加密）: ")
+    except (EOFError, getpass.GetPassWarning):
+        print("无法安全读取密码；未生成任何值。")
+        return
     print(base64.b64encode(text.encode("utf-8")).decode("ascii"))
 
 
 def stop_running_instance():
     """结束已在运行的后台监听。
 
-    优先读本目录 atrust.pid（校验映像名防 PID 重用误杀）；
+    优先读本目录 atrust.pid 与身份记录（映像路径 + 创建时间）；
     若本目录没有记录但其它目录的实例在全机运行（互斥量全机唯一），
-    按映像名兜底结束（映像名匹配天然不会误杀别的程序）。
+    打包版跨目录实例按枚举到的完整映像路径复核后结束。
     """
     stopped = False
 
@@ -1972,45 +2087,29 @@ def stop_running_instance():
             pid = None
 
         if pid is not None:
-            h = _KERNEL32.OpenProcess(0x1000, False, pid)
-            if not h:
-                print("pid %d 已退出，清理残留的 pid 文件" % pid)
+            if matches_identity(PID_FILE, pid, terminate=True):
+                stopped = True
+                print("已结束已核验的后台监听（pid %d）" % pid)
+                remove_identity(PID_FILE, pid)
                 try:
                     os.remove(PID_FILE)
                 except OSError:
                     pass
             else:
-                buf = ctypes.create_unicode_buffer(1024)
-                size = wt.DWORD(1024)
-                name = ""
-                if _KERNEL32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                    name = os.path.basename(buf.value)
-                _KERNEL32.CloseHandle(h)
-
-                allowed = ("atrust_autologin.exe", "python.exe", "pythonw.exe")
-                if name.lower() not in allowed:
-                    print("pid %d 现在是 %r，不是本工具的进程（PID 已被重用），"
-                          "跳过该记录改按进程名查找" % (pid, name))
-                    try:
-                        os.remove(PID_FILE)
-                    except OSError:
-                        pass
-                elif _terminate_pid(pid):
-                    print("已结束后台监听（pid %d）" % pid)
+                # 旧版本只写整数 PID：不得以 python.exe 名称推定它仍是监听。
+                expected = os.path.join(SCRIPT_DIR, "atrust_autologin.exe")
+                if _process_image_path(pid).lower() == expected.lower() and _terminate_pid(pid, expected):
                     stopped = True
-                    try:
-                        os.remove(PID_FILE)
-                    except OSError:
-                        pass
+                    print("已结束本目录后台监听（pid %d）" % pid)
                 else:
-                    print("结束 pid %d 失败（权限不足？）" % pid)
+                    print("pid %d 身份无法核验，未终止；旧版源码监听请在原终端手动停止" % pid)
 
     if not stopped:
         # 本目录没有记录（或记录失效），但互斥量是全机的：
         # 其它目录的实例（如便携版）也要能停掉
         others = _enum_listener_pids()
         for pid, path in others:
-            if _terminate_pid(pid):
+            if path and _terminate_pid(pid, path):
                 stopped = True
                 print("已结束后台监听（pid %d，来自 %s）" % (pid, path or "未知目录"))
             else:
@@ -2059,8 +2158,7 @@ def main():
 
     os.makedirs(SCRIPT_DIR, exist_ok=True)
     if not os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
+        save_config(CONFIG_PATH, DEFAULT_CONFIG)
         log("已生成默认配置 config.json，请填写账号密码后重新运行")
 
     cfg = load_config()
@@ -2123,8 +2221,8 @@ def main():
         if wait > 0:
             log("开机启动保护：已开机 %.0f 秒，将在开机满 %.0f 秒后开始监听（再等 %.0f 秒）"
                 % (uptime, sd, wait))
-            end = time.time() + wait
-            while time.time() < end:
+            end = time.monotonic() + wait
+            while time.monotonic() < end:
                 pump_messages(500)
             log("开机启动保护结束，开始监听")
         else:
@@ -2135,15 +2233,15 @@ def main():
     # 启动时先扫一次：如果脚本启动时登录页已经开着，也一并处理
     for hwnd in find_atrust_window(cfg.get("window_title_keyword", "aTrust"),
                                 cfg.get("min_client_size", [600, 400])):
-        _pending.append(hwnd)
+        _queue_event(hwnd)
 
-    last_scan = time.time()
-    last_beat = time.time()
+    last_scan = time.monotonic()
+    last_beat = time.monotonic()
     while True:
-        if time.time() - last_beat >= 600:
+        if time.monotonic() - last_beat >= 600:
             # 每 10 分钟一次心跳：日志里若只有心跳没有事件行，
             # 说明钩子没收到 aTrust 窗口事件（标题/门槛问题一目了然）
-            last_beat = time.time()
+            last_beat = time.monotonic()
             log("心跳: 监听中（累计候选事件=%d 待处理=%d）"
                 % (_event_count, len(_pending)))
         if _pending:
@@ -2163,11 +2261,11 @@ def main():
 
         cfg = load_config()
         fb = int(cfg.get("fallback_scan_interval", 0) or 0)
-        if fb > 0 and time.time() - last_scan >= fb:
-            last_scan = time.time()
+        if fb > 0 and time.monotonic() - last_scan >= fb:
+            last_scan = time.monotonic()
             for hwnd in find_atrust_window(cfg.get("window_title_keyword", "aTrust"),
                                 cfg.get("min_client_size", [600, 400])):
-                _pending.append(hwnd)
+                _queue_event(hwnd)
 
         pump_messages(500)
 

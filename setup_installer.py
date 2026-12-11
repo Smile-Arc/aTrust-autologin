@@ -17,6 +17,7 @@ pyinstaller --onefile --windowed --name aTrustAutoLogin_Setup setup_installer.py
   --add-binary "dist/config_cli.exe;payload"     --add-binary "dist/uninstall.exe;payload"
 """
 import os
+import ctypes
 import queue
 import shutil
 import subprocess
@@ -25,6 +26,8 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import winreg
+
+from process_control import stop_processes_in_directory
 
 APP_NAME = "aTrust 自动登录助手"
 APP_ID = "aTrustAutoLogin"
@@ -45,10 +48,13 @@ DEFAULT_CONFIG = {
     "username": "",
     "password_b64": "",
     "password": "",
+    "password_dpapi": "",
     "enabled": True,
     "trigger_delay": 0.8,
     "cooldown_after_login": 60,
     "window_title_keyword": "aTrust",
+    "trusted_executable_path": "",
+    "trusted_executable_names": ["atrust.exe", "atrustagent.exe"],
     "min_client_size": [550, 300],
     "fallback_scan_interval": 0,
     "auto_correct": True,
@@ -64,6 +70,13 @@ DEFAULT_CONFIG = {
     "click_checkbox": False,
     "verbose": True,
     "startup_delay": 0,
+    "min_detect_interval": 2.0,
+    "max_detects_per_minute": 20,
+    "cheap_check_first": True,
+    "watch_object_show": False,
+    "search_radius": 160,
+    "max_button_area": 60000,
+    "max_screenshots_per_sec": 2,
 }
 # 注意：此 dict 必须与 atrust_autologin.py 的 DEFAULT_CONFIG 保持一致
 # （2026-09-09 曾因两处漂移导致新装 config.json 账号空、尺寸门槛旧值）。
@@ -125,26 +138,12 @@ def installed_location():
         return None
 
 
-def stop_running_apps(progress=None):
-    """覆盖文件前结束正在运行的程序（监听先优雅 --stop 清理 pid 文件）"""
+def stop_running_apps(target, progress=None):
+    """覆盖前只停止所选安装目录内的程序，保留其他副本。"""
     if progress:
         progress(3, "停止正在运行的程序…")
-    exe = os.path.join(DEFAULT_DIR, "atrust_autologin.exe")
-    try:
-        si = subprocess.STARTUPINFO()
-        si.dwFlags = subprocess.STARTF_USESTDHANDLES
-        if os.path.exists(exe):
-            subprocess.Popen([exe, "--stop"], cwd=DEFAULT_DIR, startupinfo=si,
-                             creationflags=0x00000008 | 0x00000200,
-                             close_fds=True).wait(timeout=20)
-    except Exception:
-        pass
-    for name in ("atrust_autologin.exe", "config_gui.exe", "config_cli.exe"):
-        try:
-            subprocess.run(["taskkill", "/IM", name, "/F"],
-                           creationflags=CREATE_NO_WINDOW, capture_output=True, timeout=30)
-        except Exception:
-            pass
+    stop_processes_in_directory(target,
+                                ("atrust_autologin.exe", "config_gui.exe", "config_cli.exe"))
 
 
 def register_uninstall(target):
@@ -187,7 +186,7 @@ def perform_install(target, opts, progress):
     if missing:
         raise RuntimeError("安装包缺少文件：%s（请重新打包）" % ", ".join(missing))
 
-    stop_running_apps(progress)
+    stop_running_apps(target, progress)
 
     progress(8, "创建目录：%s" % target)
     os.makedirs(target, exist_ok=True)
@@ -418,11 +417,11 @@ def install_silent():
 def main():
     if is_silent():
         sys.exit(install_silent())
-    root = tk.Tk()
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    root = tk.Tk()
     Wizard(root).run()
 
 

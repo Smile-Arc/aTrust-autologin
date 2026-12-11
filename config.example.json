@@ -1,20 +1,23 @@
 {
-  "username": "你的账号",
+  "username": "",
   "password": "",
   "password_b64": "",
+  "password_dpapi": "",
   "enabled": true,
   "trigger_delay": 0.8,
   "cooldown_after_login": 60,
   "window_title_keyword": "aTrust",
+  "trusted_executable_path": "",
+  "trusted_executable_names": ["atrust.exe", "atrustagent.exe"],
   "min_client_size": [550, 300],
   "fallback_scan_interval": 0,
   "startup_delay": 0,
   "coords": {
-    "username": [1060, 296],
-    "password": [1060, 386],
-    "checkbox": [816, 466],
-    "login_button": [1060, 534],
-    "design_size": [1383, 855]
+    "username": [1059, 295],
+    "password": [1059, 385],
+    "checkbox": [815, 466],
+    "login_button": [1059, 533],
+    "design_size": [1382, 854]
   },
   "login_button_color": [28, 110, 255],
   "color_tolerance": 40,
@@ -27,5 +30,5 @@
   "watch_object_show": false,
   "search_radius": 160,
   "max_button_area": 60000,
-  "max_screenshots_per_sec": 3
+  "max_screenshots_per_sec": 2
 }

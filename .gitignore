@@ -8,6 +8,8 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+/release-dist/
+/release-build/
 
 # PyInstaller 构建产物
 dist/

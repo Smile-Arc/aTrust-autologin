@@ -10,11 +10,16 @@ aTrust 自动登录助手 · 命令行配置器（零第三方依赖）
 
 本文件只用 Python 标准库，Python 3.6+ 可直接运行，不需要 pip install。
 """
-import base64
+import copy
+import getpass
+import math
+import warnings
 import io
-import json
 import os
 import sys
+
+from config_store import (ConfigError, CredentialError, get_password, read_config,
+                          save_config as write_config, set_password)
 
 # 输出编码策略：
 # - 真实控制台（双击运行）：保持默认，Python 走 WriteConsoleW，中文在 GBK 码页也正常
@@ -38,12 +43,15 @@ CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
 
 DEFAULTS = {
     "username": "",
+    "password_dpapi": "",
     "password_b64": "",
     "password": "",
     "enabled": True,
     "trigger_delay": 0.8,
     "cooldown_after_login": 60,
     "window_title_keyword": "aTrust",
+    "trusted_executable_path": "",
+    "trusted_executable_names": ["atrust.exe", "atrustagent.exe"],
     "min_client_size": [550, 300],
     "fallback_scan_interval": 0,
     "auto_correct": True,
@@ -65,43 +73,24 @@ DEFAULTS = {
     "search_radius": 160,
     "max_button_area": 60000,
     "max_screenshots_per_sec": 2,
+    "max_detects_per_minute": 20,
+    "min_detect_interval": 2.0,
+    "cheap_check_first": True,
+    "watch_object_show": False,
+    "search_radius": 160,
+    "max_button_area": 60000,
     "startup_delay": 0,
 }
 
 
 def load_config():
-    cfg = json.loads(json.dumps(DEFAULTS))      # 深拷贝
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                cfg.update(data)
-        except Exception as e:
-            print("[警告] config.json 解析失败（%s），将使用默认配置" % e)
-    # 补齐缺失的键，保证老配置文件升级后也能用
-    for k, v in DEFAULTS.items():
-        if k not in cfg:
-            cfg[k] = v
-    if not isinstance(cfg.get("coords"), dict):
-        cfg["coords"] = {}
-    for k, v in DEFAULTS["coords"].items():
-        cfg["coords"].setdefault(k, v)
-    return cfg
+    return read_config(CONFIG_PATH, DEFAULTS)
 
 
 def save_config(cfg):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-
-
-def get_password(cfg):
-    if cfg.get("password_b64"):
-        try:
-            return base64.b64decode(cfg["password_b64"]).decode("utf-8")
-        except Exception:
-            pass
-    return cfg.get("password", "")
+    saved = write_config(CONFIG_PATH, cfg)
+    cfg.clear()
+    cfg.update(saved)
 
 
 def input_line(prompt):
@@ -112,36 +101,13 @@ def input_line(prompt):
 
 
 def input_password(prompt="新密码（输入时不显示，直接回车表示不改）: "):
-    """带星号遮罩的密码输入；非 Windows 或重定向时退化为明文输入"""
-    print(prompt, end="", flush=True)
-    try:
-        import msvcrt
-        chars = []
-        while True:
-            ch = msvcrt.getwch()
-            if ch in ("\r", "\n"):
-                print("")
-                break
-            if ch == "\x03":                    # Ctrl+C
-                raise KeyboardInterrupt
-            if ch == "\x08":                    # 退格
-                if chars:
-                    chars.pop()
-                    sys.stdout.write("\b \b")
-                    sys.stdout.flush()
-                continue
-            if ch == "\x00" or ch == "\xe0":    # 功能键，吞掉后继码
-                msvcrt.getwch()
-                continue
-            chars.append(ch)
-            sys.stdout.write("*")
-            sys.stdout.flush()
-        return "".join(chars)
-    except Exception:
+    """Never silently fall back to an echoing password prompt."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
         try:
-            return input_line("")
-        except Exception:
-            return ""
+            return getpass.getpass(prompt)
+        except (getpass.GetPassWarning, EOFError) as exc:
+            raise CredentialError("当前终端不支持隐藏密码输入，请使用正常控制台或图形配置器") from exc
 
 
 def input_bool(prompt, current):
@@ -166,6 +132,9 @@ def input_number(prompt, current, vmin=None, vmax=None):
             num = float(v)
         except ValueError:
             print("  请输入数字")
+            continue
+        if not math.isfinite(num):
+            print("  请输入有限数字")
             continue
         if vmin is not None and num < vmin:
             print("  不能小于 %s" % vmin)
@@ -267,8 +236,7 @@ def menu_credentials(cfg):
         elif c == "2":
             v = input_password()
             if v:
-                cfg["password"] = v
-                cfg["password_b64"] = base64.b64encode(v.encode("utf-8")).decode("ascii")
+                set_password(cfg, v)
                 save_config(cfg)
                 print("  已保存密码（长度 %d）" % len(v))
         elif c == "3":
@@ -277,8 +245,7 @@ def menu_credentials(cfg):
             if u:
                 cfg["username"] = u
             if p:
-                cfg["password"] = p
-                cfg["password_b64"] = base64.b64encode(p.encode("utf-8")).decode("ascii")
+                set_password(cfg, p)
             save_config(cfg)
             print("  已保存。")
         elif c == "0":
@@ -323,10 +290,9 @@ def menu_advanced(cfg):
             if input_line("确认恢复默认值？输入 y 确认: ").lower() == "y":
                 keep_u, keep_p = cfg.get("username"), get_password(cfg)
                 cfg.clear()
-                cfg.update(json.loads(json.dumps(DEFAULTS)))
+                cfg.update(copy.deepcopy(DEFAULTS))
                 cfg["username"] = keep_u
-                cfg["password"] = keep_p
-                cfg["password_b64"] = base64.b64encode(keep_p.encode("utf-8")).decode("ascii") if keep_p else ""
+                set_password(cfg, keep_p)
                 print("  已恢复默认（保留账号密码）")
         elif c == "0":
             save_config(cfg)
@@ -379,5 +345,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except (ConfigError, CredentialError, OSError) as exc:
+        print("\n[错误] %s；原配置文件未覆盖。" % exc)
+        raise SystemExit(1)
     except KeyboardInterrupt:
         print("\n\n已取消。")

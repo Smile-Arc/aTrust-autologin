@@ -11,11 +11,10 @@ aTrust 自动登录助手 - 图形配置界面（v1.2.0，CustomTkinter 重制�
 """
 
 import atexit
-import base64
 import ctypes
 import ctypes.wintypes as wt
-import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,6 +25,11 @@ import tkinter as tk
 from tkinter import messagebox
 
 import customtkinter as ctk
+
+from config_store import (ConfigError, CredentialError, get_password, read_config,
+                          save_config as write_config, set_password)
+from process_control import stop_processes_in_directory
+from listener_identity import matches_identity, remove_identity
 
 # PyInstaller 打包（frozen）模式下 __file__ 指向临时解压目录，
 # 配置文件必须放在 exe 同目录；此时监听程序是同目录的 atrust_autologin.exe
@@ -59,26 +63,17 @@ def remove_pid():
     except Exception:
         pass
 
-# 启动监听进程时依次尝试的解释器（需要已装 pyautogui 等依赖）
-RUNNER_CANDIDATES = [
-    sys.executable,          # 源码运行：优先当前解释器
-    "python",                # 其次 PATH 里的 python
-]
+# 主监听程序只有标准库依赖；优先使用当前源码解释器。
+RUNNER_CANDIDATES = [sys.executable, "python"]
 
 
 def find_runner_python():
-    """找到能运行主脚本（装了依赖）的解释器；打包版不需要"""
+    """Locate an interpreter without requiring obsolete third-party packages."""
     if FROZEN:
         return None
-    for p in RUNNER_CANDIDATES:
-        try:
-            r = subprocess.run(
-                [p, "-c", "import pyautogui, pyperclip, win32gui"],
-                capture_output=True, timeout=60, creationflags=NO_WINDOW)
-            if r.returncode == 0:
-                return p
-        except Exception:
-            continue
+    for candidate in RUNNER_CANDIDATES:
+        if candidate and (os.path.isfile(candidate) or shutil.which(candidate)):
+            return candidate
     return None
 
 
@@ -88,10 +83,11 @@ def monitor_command(args=()):
         if not os.path.exists(MAIN_EXE):
             return None, "找不到主程序：%s\n请确保 atrust_autologin.exe 与本程序在同一文件夹。" % MAIN_EXE
         return [MAIN_EXE] + list(args), None
+    if not os.path.isfile(MAIN_SCRIPT):
+        return None, "找不到主脚本：%s" % MAIN_SCRIPT
     runner = find_runner_python()
     if not runner:
-        return None, ("没有找到装好依赖的 Python。\n\n"
-                      "请先用 pip 安装 pyautogui pyperclip pywin32，再启动监听。")
+        return None, "没有找到可用的 Python 解释器，请检查 Python 安装和 PATH。"
     return [runner, "-u", MAIN_SCRIPT] + list(args), None
 
 
@@ -155,9 +151,12 @@ def find_any_listener():
         try:
             pid = int(open(MONITOR_PID_FILE, encoding="utf-8").read().strip())
             path = _process_image_path(pid)
-            if path and os.path.basename(path).lower() in (
-                    "atrust_autologin.exe", "python.exe", "pythonw.exe"):
-                return pid, path
+            if path:
+                name = os.path.basename(path).lower()
+                if name == "atrust_autologin.exe":
+                    return pid, path
+                if name in ("python.exe", "pythonw.exe") and matches_identity(MONITOR_PID_FILE, pid):
+                    return pid, path
         except Exception:
             pass
     snap = _KERNEL32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
@@ -174,7 +173,6 @@ def find_any_listener():
                     path = _process_image_path(pid)
                     if path:
                         return pid, path
-                    return pid, None
             ok = _KERNEL32.Process32NextW(snap, ctypes.byref(entry))
     finally:
         _KERNEL32.CloseHandle(snap)
@@ -189,6 +187,8 @@ def autostart_command():
     if FROZEN:
         if os.path.exists(MAIN_EXE):
             return '"%s" --autostart' % MAIN_EXE
+        return None
+    if not os.path.isfile(MAIN_SCRIPT):
         return None
     runner = find_runner_python()
     if not runner:
@@ -274,15 +274,26 @@ CONFIG_PATH = default_config_path()
 
 DEFAULTS = {
     "username": "",
+    "password_dpapi": "",
     "password_b64": "",
     "password": "",
     "enabled": True,
     "trigger_delay": 0.8,
     "cooldown_after_login": 60,
     "window_title_keyword": "aTrust",
-    "min_client_size": [600, 400],
+    "trusted_executable_path": "",
+    "trusted_executable_names": ["atrust.exe", "atrustagent.exe"],
+    "min_client_size": [550, 300],
     "fallback_scan_interval": 0,
     "startup_delay": 0,
+    "auto_correct": True,
+    "min_detect_interval": 2.0,
+    "max_detects_per_minute": 20,
+    "cheap_check_first": True,
+    "watch_object_show": False,
+    "search_radius": 160,
+    "max_button_area": 60000,
+    "max_screenshots_per_sec": 2,
     "coords": {
         "username": [1059, 295],
         "password": [1059, 385],
@@ -298,22 +309,11 @@ DEFAULTS = {
 
 
 def load_config():
-    cfg = json.loads(json.dumps(DEFAULTS))   # 深拷贝
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg.update(json.load(f))
-    except Exception:
-        pass
-    return cfg
+    return read_config(CONFIG_PATH, DEFAULTS)
 
 
 def decode_password(cfg):
-    if cfg.get("password_b64"):
-        try:
-            return base64.b64decode(cfg["password_b64"]).decode("utf-8")
-        except Exception:
-            return ""
-    return cfg.get("password", "")
+    return get_password(cfg)
 
 
 def _window_icon_path():
@@ -347,6 +347,8 @@ C_PRIMARY_HOVER = "#1D4ED8"
 C_PRIMARY_SOFT = "#EFF4FF"
 C_DANGER = "#DC2626"
 C_DANGER_HOVER = "#B91C1C"
+C_SUCCESS = "#15803D"
+C_WARNING = "#92400E"
 C_GRAY_BTN = "#F1F5F9"
 C_GRAY_BTN_HOVER = "#E2E8F0"
 
@@ -354,7 +356,7 @@ C_GRAY_BTN_HOVER = "#E2E8F0"
 _DIAG_DONE = object()
 C_TEXT = "#1F2329"
 C_SUB = "#6B7280"
-C_HINT = "#94A3B8"
+C_HINT = "#64748B"
 
 
 class App:
@@ -363,16 +365,18 @@ class App:
         self.cfg = load_config()
         self.proc = None
         self.msg_queue = queue.Queue()
+        self._diag_running = False
+        self._dirty = False
 
         root.title("aTrust 自动登录助手 v%s" % APP_VERSION)
         root.configure(fg_color=C_BG)
         root.minsize(720, 520)
         root.grid_columnconfigure(0, weight=1)
-        root.grid_rowconfigure(0, weight=1)
+        root.grid_rowconfigure(1, weight=1)
         # 高 DPI 下 CTk 控件较大，内容总高可能超过屏幕：全部放进滚动容器，
         # 小屏（1080p + 125% 缩放）也能完整操作
         self.body = ctk.CTkScrollableFrame(root, fg_color=C_BG, corner_radius=0)
-        self.body.grid(row=0, column=0, sticky="nsew")
+        self.body.grid(row=1, column=0, sticky="nsew")
         self.body.grid_columnconfigure(0, weight=1)
 
         self.font_title = ctk.CTkFont(family="Microsoft YaHei UI", size=19, weight="bold")
@@ -386,30 +390,14 @@ class App:
         self._build_run_card()
         self._build_coord_card()
         self._build_log_card()
+        self._build_actions()
+        self._form_vars = [self.var_user, self.var_pass, self.var_enabled,
+                           self.var_delay, *self.coord_vars.values(), self.var_design]
+        self._saved_form_values = self._form_values()
+        for variable in self._form_vars:
+            variable.trace_add("write", self._on_form_change)
+        root.bind("<Control-s>", self._save_shortcut)
 
-        # 临时调试：转储运行卡内控件布局（定位按钮行渲染问题后移除）
-        def _dump_layout():
-            try:
-                with open(os.path.join(SCRIPT_DIR, "gui_layout_dbg.log"), "w",
-                          encoding="utf-8") as _f:
-                    _f.write("window=%dx%d\n" % (root.winfo_width(), root.winfo_height()))
-
-                    def _dump(_w, _d):
-                        try:
-                            _t = str(_w.cget("text"))
-                        except Exception:
-                            _t = ""
-                        _f.write("%s%s x=%d y=%d w=%d h=%d %s\n" % (
-                            "  " * _d, _w.winfo_class(), _w.winfo_x(), _w.winfo_y(),
-                            _w.winfo_width(), _w.winfo_height(), _t[:20]))
-                        for _c in _w.winfo_children():
-                            _dump(_c, _d + 1)
-
-                    _dump(root, 0)
-            except Exception:
-                pass
-
-        root.after(1200, _dump_layout)
         root.after(150, self._drain_queue)
 
     # ---------------- 界面 ----------------
@@ -423,43 +411,57 @@ class App:
         return f
 
     def _build_header(self):
-        head = ctk.CTkFrame(self.body, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 2))
+        head = ctk.CTkFrame(self.root, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 10))
         head.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(head, text="aTrust 自动登录助手", font=self.font_title,
                      text_color=C_TEXT).grid(row=0, column=0, sticky="w")
-        self.var_status = tk.StringVar(value="未运行")
+        self.status_badge = ctk.CTkLabel(
+            head, text="未运行", font=self.font_small, width=90, height=28,
+            fg_color=C_GRAY_BTN_HOVER, text_color=C_SUB, corner_radius=14)
+        self.status_badge.grid(row=0, column=1, sticky="e", padx=(12, 0))
+        self.var_status = tk.StringVar(value="填写账号和密码，保存后启动监听。")
         ctk.CTkLabel(head, textvariable=self.var_status, font=self.font_small,
-                     text_color=C_SUB).grid(row=1, column=0, sticky="w", pady=(2, 0))
+                     text_color=C_SUB, wraplength=560, justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
     def _build_cred_card(self):
-        f = self._card(1, "账号配置")
+        f = self._card(0, "账号配置")
 
         ctk.CTkLabel(f, text="账号", font=self.font_body, text_color=C_TEXT).grid(
             row=1, column=0, sticky="e", padx=(16, 10), pady=4)
         self.var_user = tk.StringVar(value=self.cfg.get("username", ""))
-        ctk.CTkEntry(f, textvariable=self.var_user, width=260, height=30,
-                     font=self.font_body).grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
+        self.entry_user = ctk.CTkEntry(
+            f, textvariable=self.var_user, height=36, font=self.font_body)
+        self.entry_user.grid(row=1, column=1, columnspan=2, sticky="ew",
+                             padx=(0, 16), pady=(6, 4))
 
         ctk.CTkLabel(f, text="密码", font=self.font_body, text_color=C_TEXT).grid(
             row=2, column=0, sticky="e", padx=(16, 10), pady=4)
-        self.var_pass = tk.StringVar(value=decode_password(self.cfg))
+        self._password_unavailable = False
+        try:
+            password = decode_password(self.cfg)
+        except CredentialError as exc:
+            password = ""
+            self._password_unavailable = True
+            messagebox.showwarning("请重新设置密码", str(exc))
+        self.var_pass = tk.StringVar(value=password)
         self.entry_pass = ctk.CTkEntry(f, textvariable=self.var_pass, width=260,
-                                       height=30, font=self.font_body, show="•")
-        self.entry_pass.grid(row=2, column=1, sticky="w", pady=4)
-        ctk.CTkButton(f, text="显示", width=56, height=30, font=self.font_small,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT,
-                      hover_color=C_GRAY_BTN_HOVER,
-                      command=self._toggle_pass).grid(row=2, column=2, sticky="w", padx=(8, 16))
+                                       height=36, font=self.font_body, show="•")
+        self.entry_pass.grid(row=2, column=1, sticky="ew", pady=4)
+        self.btn_pass_toggle = ctk.CTkButton(
+            f, text="显示", width=64, height=36, font=self.font_small,
+            fg_color=C_GRAY_BTN, text_color=C_TEXT,
+            hover_color=C_GRAY_BTN_HOVER, command=self._toggle_pass)
+        self.btn_pass_toggle.grid(row=2, column=2, sticky="w", padx=(8, 16))
 
-        self.var_b64 = tk.BooleanVar(value=bool(self.cfg.get("password_b64")))
-        ctk.CTkSwitch(f, text="密码用 base64 存储（避免明文被瞄到，非加密）",
-                      variable=self.var_b64, onvalue=True, offvalue=False,
-                      font=self.font_small, text_color=C_SUB, progress_color=C_PRIMARY).grid(
-            row=3, column=1, columnspan=2, sticky="w", pady=(2, 12))
+        ctk.CTkLabel(f, text="密码加密保存在本机，仅当前 Windows 账号可读取。",
+                     font=self.font_small, text_color=C_SUB, wraplength=440,
+                     justify="left").grid(
+            row=3, column=1, columnspan=2, sticky="w", padx=(0, 16), pady=(2, 14))
 
     def _build_run_card(self):
-        f = self._card(2, "运行")
+        f = self._card(1, "运行设置与工具")
 
         # 两个开关放同一 pack 行，避免 grid 列冲突互相叠盖
         sw = ctk.CTkFrame(f, fg_color="transparent")
@@ -469,7 +471,7 @@ class App:
                       onvalue=True, offvalue=False, font=self.font_body,
                       text_color=C_TEXT, progress_color=C_PRIMARY).pack(side="left")
         self.var_autostart = tk.BooleanVar(value=autostart_enabled())
-        ctk.CTkSwitch(sw, text="开机自动启动监听（无窗口）", variable=self.var_autostart,
+        ctk.CTkSwitch(sw, text="开机启动监听", variable=self.var_autostart,
                       onvalue=True, offvalue=False, font=self.font_body,
                       text_color=C_TEXT, progress_color=C_PRIMARY,
                       command=self.toggle_autostart).pack(side="left", padx=(28, 0))
@@ -488,45 +490,37 @@ class App:
             row=3, column=0, columnspan=3, sticky="w", padx=16, pady=(2, 0))
 
         btns = ctk.CTkFrame(f, fg_color="transparent")
-        btns.grid(row=4, column=0, columnspan=3, sticky="w", padx=16, pady=(8, 0))
-        ctk.CTkButton(btns, text="保存配置", width=92, height=32, font=self.font_body,
-                      fg_color="transparent", border_width=1, border_color="#BFDBFE",
-                      text_color=C_PRIMARY, hover_color=C_PRIMARY_SOFT,
-                      command=self.save).pack(side="left", padx=(0, 8))
-        self.btn_start = ctk.CTkButton(btns, text="启动监听", width=100, height=32,
-                                       font=self.font_body, fg_color=C_PRIMARY,
-                                       hover_color=C_PRIMARY_HOVER, command=self.start)
-        self.btn_start.pack(side="left", padx=(0, 8))
-        self.btn_stop = ctk.CTkButton(btns, text="停止监听", width=100, height=32,
-                                      font=self.font_body, fg_color=C_DANGER,
-                                      hover_color=C_DANGER_HOVER, command=self.stop,
-                                      state="disabled")
-        self.btn_stop.pack(side="left", padx=(0, 8))
-        ctk.CTkButton(btns, text="检测登录页", width=100, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.test_page).pack(side="left", padx=(0, 8))
+        btns.grid(row=4, column=0, columnspan=3, sticky="ew", padx=16, pady=(12, 0))
+        for column in range(3):
+            btns.grid_columnconfigure(column, weight=1, uniform="tools")
+        self.btn_test = ctk.CTkButton(
+            btns, text="检测登录页", width=100, height=32, font=self.font_body,
+            fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
+            command=self.test_page)
+        self.btn_test.grid(row=0, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
+        self.btn_doctor = ctk.CTkButton(
+            btns, text="环境自检", width=92, height=32, font=self.font_body,
+            fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
+            command=self.run_doctor)
+        self.btn_doctor.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(0, 8))
+        self.btn_calibrate = ctk.CTkButton(
+            btns, text="坐标校准", width=92, height=32, font=self.font_body,
+            fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
+            command=self.run_calibrate)
+        self.btn_calibrate.grid(row=0, column=2, sticky="ew", pady=(0, 8))
         ctk.CTkButton(btns, text="坐标探针", width=92, height=32, font=self.font_body,
                       fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.open_probe).pack(side="left")
+                      command=self.open_probe).grid(row=1, column=0, sticky="ew", padx=(0, 8))
+        ctk.CTkButton(btns, text="打开日志文件", width=92, height=32, font=self.font_body,
+                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
+                      command=self.open_log).grid(row=1, column=1, sticky="ew", padx=(0, 8))
+        ctk.CTkButton(btns, text="打开程序目录", width=110, height=32, font=self.font_body,
+                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
+                      command=self.open_dir).grid(row=1, column=2, sticky="ew")
 
-        btns2 = ctk.CTkFrame(f, fg_color="transparent")
-        btns2.grid(row=5, column=0, columnspan=3, sticky="w", padx=16, pady=(8, 0))
-        ctk.CTkButton(btns2, text="环境自检", width=92, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.run_doctor).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(btns2, text="坐标校准", width=92, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.run_calibrate).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(btns2, text="打开日志", width=92, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.open_log).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(btns2, text="打开程序目录", width=110, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.open_dir).pack(side="left")
-
-        ctk.CTkLabel(f, text="关闭本窗口不会停止后台监听（它以无窗口方式驻留）；"
-                            "要停止请点「停止监听」。",
-                     font=self.font_small, text_color=C_HINT).grid(
+        ctk.CTkLabel(f, text="关闭窗口后监听继续运行，需要停止时点击「停止监听」。",
+                     font=self.font_small, text_color=C_HINT, wraplength=480,
+                     justify="left").grid(
             row=6, column=0, columnspan=3, sticky="w", padx=16, pady=(8, 12))
 
         # 启动时检测：是否已有后台（无窗口）监听在运行
@@ -538,9 +532,7 @@ class App:
         pid, path = find_any_listener()
         if pid and not (self.proc and self.proc.poll() is None):
             src = self._foreign_source(path)
-            self.var_status.set(
-                "后台监听运行中（pid %d，无窗口）%s。可直接停止，或保持后台运行。"
-                % (pid, src))
+            self._set_listener_status(True, "后台监听运行中（PID %d）%s" % (pid, src))
             self.info("检测到已在后台运行的监听（pid %d）%s。" % (pid, src))
             self.info("提示：监听全机只能有一个实例；如需重启请先点「停止监听」。")
 
@@ -551,13 +543,22 @@ class App:
         return ""
 
     def _build_coord_card(self):
-        f = self._card(3, "点击坐标（基于基准尺寸窗口，会自动缩放）")
+        card = self._card(2, "点击坐标")
+        self.btn_coords = ctk.CTkButton(
+            card, text="展开设置", width=90, height=28, font=self.font_small,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_BTN_HOVER,
+            text_color=C_TEXT, command=self._toggle_coords)
+        self.btn_coords.grid(row=0, column=2, sticky="e", padx=16, pady=10)
+        self.coord_frame = ctk.CTkFrame(card, fg_color="transparent")
+        f = self.coord_frame
+        f.grid_columnconfigure(1, weight=1)
+        f.grid_columnconfigure(3, weight=1)
 
         self.coord_vars = {}
         labels = [("username", "账号框"), ("password", "密码框"),
                   ("checkbox", "勾选框"), ("login_button", "登录按钮")]
         for i, (key, name) in enumerate(labels):
-            r, col = 1 + i // 2, (i % 2) * 3
+            r, col = 1 + i // 2, (i % 2) * 2
             ctk.CTkLabel(f, text=name, font=self.font_body, text_color=C_TEXT).grid(
                 row=r, column=col, sticky="e", padx=(16, 8), pady=3)
             v = tk.StringVar(value=", ".join(
@@ -575,7 +576,7 @@ class App:
             row=3, column=1, sticky="w", pady=(3, 12))
         ctk.CTkLabel(f, text="（当前登录窗客户区宽高，「检测登录页」可看到）",
                      font=self.font_small, text_color=C_HINT).grid(
-            row=3, column=2, columnspan=2, sticky="w", padx=8, pady=(3, 12))
+            row=4, column=0, columnspan=4, sticky="w", padx=16, pady=(0, 12))
         # 记录坐标输入框的初始值：save() 时只有用户真正改过的字段才写回，
         # 防止界面内存里的旧坐标覆盖 --calibrate 刚写进配置文件的新坐标
         #（09-09 用户实测：校准完点「启动监听」，校准结果被旧输入框覆盖）。
@@ -586,18 +587,82 @@ class App:
         self._coord_snapshot["design_size"] = self.var_design.get().strip()
 
     def _build_log_card(self):
-        f = self._card(4, "日志")
+        f = self._card(3, "运行日志")
         f.grid_configure(pady=(8, 16))
-        self.log = ctk.CTkTextbox(f, font=self.font_mono, wrap="word", height=130,
+        ctk.CTkButton(f, text="清空显示", width=90, height=28, font=self.font_small,
+                      fg_color=C_GRAY_BTN, text_color=C_TEXT,
+                      hover_color=C_GRAY_BTN_HOVER, command=self._clear_log).grid(
+            row=0, column=2, sticky="e", padx=16, pady=10)
+        self.log = ctk.CTkTextbox(f, font=self.font_mono, wrap="word", height=170,
                                   fg_color="#F8FAFC", text_color=C_TEXT,
                                   border_width=1, border_color="#E2E8F0",
                                   corner_radius=8)
         self.log.grid(row=1, column=0, columnspan=3, sticky="ew", padx=16, pady=(4, 12))
         self.log.configure(state="disabled")
 
+    def _build_actions(self):
+        footer = ctk.CTkFrame(self.root, fg_color=C_CARD, corner_radius=0)
+        footer.grid(row=2, column=0, sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+        self.var_save_status = tk.StringVar(value="配置已加载")
+        self.save_status = ctk.CTkLabel(
+            footer, textvariable=self.var_save_status, font=self.font_small, text_color=C_SUB)
+        self.save_status.grid(row=0, column=0, sticky="w", padx=24, pady=(10, 0))
+        actions = ctk.CTkFrame(footer, fg_color="transparent")
+        actions.grid(row=1, column=0, sticky="ew", padx=24, pady=(4, 14))
+        for column in range(3):
+            actions.grid_columnconfigure(column, weight=1, uniform="actions")
+        self.btn_save = ctk.CTkButton(
+            actions, text="保存配置", height=38, font=self.font_body,
+            fg_color=C_PRIMARY_SOFT, text_color=C_PRIMARY,
+            hover_color="#DBEAFE", command=self.save)
+        self.btn_save.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        self.btn_start = ctk.CTkButton(
+            actions, text="启动监听", height=38, font=self.font_body,
+            fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER, command=self.start)
+        self.btn_start.grid(row=0, column=1, sticky="ew", padx=(0, 10))
+        self.btn_stop = ctk.CTkButton(
+            actions, text="停止监听", height=38, font=self.font_body,
+            fg_color=C_GRAY_BTN, hover_color=C_DANGER_HOVER,
+            command=self.stop, state="disabled")
+        self.btn_stop.grid(row=0, column=2, sticky="ew")
+
+    def _toggle_coords(self):
+        if self.coord_frame.winfo_manager():
+            self.coord_frame.grid_remove()
+            self.btn_coords.configure(text="展开设置")
+        else:
+            self.coord_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+            self.btn_coords.configure(text="收起设置")
+
+    def _form_values(self):
+        return tuple(variable.get() for variable in self._form_vars)
+
+    def _on_form_change(self, *_):
+        self._dirty = self._form_values() != self._saved_form_values
+        self.var_save_status.set("有未保存的修改" if self._dirty else "配置已加载")
+        self.save_status.configure(text_color=C_WARNING if self._dirty else C_SUB)
+        self.btn_save.configure(text="保存配置 *" if self._dirty else "保存配置")
+
+    def _save_shortcut(self, _event):
+        self.save()
+        return "break"
+
+    def _set_listener_status(self, running, detail=None, starting=False):
+        self.btn_start.configure(state="disabled" if running else "normal")
+        self.btn_stop.configure(state="normal" if running else "disabled",
+                                fg_color=C_DANGER if running else C_GRAY_BTN)
+        self.status_badge.configure(
+            text="正在启动" if starting else ("监听中" if running else "未运行"),
+            text_color=C_PRIMARY if starting else (C_SUCCESS if running else C_SUB),
+            fg_color=C_PRIMARY_SOFT if starting else ("#DCFCE7" if running else C_GRAY_BTN_HOVER))
+        self.var_status.set(detail or ("关闭窗口后监听继续在后台运行。" if running else "监听已停止。"))
+
     # ---------------- 行为 ----------------
     def _toggle_pass(self):
-        self.entry_pass.configure(show="" if self.entry_pass.cget("show") else "•")
+        visible = bool(self.entry_pass.cget("show"))
+        self.entry_pass.configure(show="" if visible else "•")
+        self.btn_pass_toggle.configure(text="隐藏" if visible else "显示")
 
     def _parse_pair(self, text, name):
         parts = [p.strip() for p in text.replace("，", ",").split(",") if p.strip()]
@@ -610,12 +675,9 @@ class App:
             cfg = load_config()
             cfg["username"] = self.var_user.get().strip()
             pw = self.var_pass.get()
-            if self.var_b64.get():
-                cfg["password_b64"] = base64.b64encode(pw.encode("utf-8")).decode("ascii")
-                cfg["password"] = ""
-            else:
-                cfg["password"] = pw
-                cfg["password_b64"] = ""
+            if self._password_unavailable and not pw:
+                raise CredentialError("原密码无法解密，请先重新输入密码；原配置文件已保留")
+            set_password(cfg, pw)
             cfg["enabled"] = bool(self.var_enabled.get())
             raw_sd = str(self.var_delay.get()).strip() or "0"
             sd = float(raw_sd)
@@ -633,15 +695,20 @@ class App:
             if ds != self._coord_snapshot.get("design_size"):
                 cfg["coords"]["design_size"] = self._parse_pair(ds, "基准尺寸")
 
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
-            self.cfg = cfg
+            self.cfg = write_config(CONFIG_PATH, cfg)
+            self._password_unavailable = False
+            self._refresh_coord_snapshot()
+            self._saved_form_values = self._form_values()
+            self._on_form_change()
+            self.var_save_status.set("配置已保存")
             if not quiet:
                 self.info("配置已保存到 %s（监听中的进程会自动热加载，无需重启）" % CONFIG_PATH)
+            return True
         except ValueError as e:
             messagebox.showerror("格式错误", str(e))
         except Exception as e:
             messagebox.showerror("保存失败", str(e))
+        return False
 
     def start(self):
         if self.proc and self.proc.poll() is None:
@@ -650,13 +717,12 @@ class App:
         pid, path = find_any_listener()
         if pid:
             src = self._foreign_source(path)
-            self.var_status.set("后台监听运行中（pid %d，无窗口）%s" % (pid, src))
+            self._set_listener_status(True, "后台监听运行中（PID %d）%s" % (pid, src))
             self.info("后台监听已在运行（pid %d）%s，无需重复启动。" % (pid, src))
             self.info("监听全机只能有一个实例；要重启请先点「停止监听」。")
-            self.btn_start.configure(state="disabled")
-            self.btn_stop.configure(state="normal")
             return
-        self.save(quiet=True)
+        if not self.save(quiet=True):
+            return
         cmd, err = monitor_command()
         if not cmd:
             messagebox.showerror("无法启动监听", err)
@@ -682,56 +748,69 @@ class App:
             threading.Thread(target=self._read_output, args=(self.proc,), daemon=True).start()
         else:
             self._start_log_tail()
-        self.btn_start.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self.var_status.set("正在启动…")
+        self._set_listener_status(True, "正在启动，请稍候…", starting=True)
         self.info("已启动监听进程")
         # 启动验证：onefile 解压约 2~3 秒，若因单实例互斥被拒会在这之后退出。
         # 不能只显示"已启动"——必须确认进程真的活下来，否则按钮状态与现实脱节。
-        self.root.after(4000, self._verify_start)
+        proc = self.proc
+        self.root.after(4000, lambda: self._verify_start(proc))
 
-    def _verify_start(self):
-        if self.proc and self.proc.poll() is None:
-            self.var_status.set("监听中（空闲 0% CPU）——关闭本窗口后监听仍驻留后台")
+    def _verify_start(self, proc):
+        # 停止或重新启动后，旧进程的延迟回调不再修改当前状态。
+        if self.proc is not proc:
             return
-        self.var_status.set("未运行（上次启动失败）")
-        self.btn_start.configure(state="normal")
-        self.btn_stop.configure(state="disabled")
+        if proc.poll() is None:
+            self._set_listener_status(True)
+            self.root.after(2000, lambda: self._watch_process(proc))
+            return
+        self.proc = None
+        self._set_listener_status(False, "启动未成功，请查看运行日志。")
         self.info("监听进程启动后退出了，请看上方日志里的原因。")
         self.info("最常见原因：电脑上另一份程序的监听还在运行（如便携版/旧副本）——"
                   "点「停止监听」结束它，再重新启动即可。")
 
+    def _watch_process(self, proc):
+        if self.proc is not proc:
+            return
+        if proc.poll() is None:
+            self.root.after(2000, lambda: self._watch_process(proc))
+            return
+        self.proc = None
+        self._set_listener_status(False, "监听进程已退出，请查看运行日志。")
+        self.info("监听进程已退出（退出码 %s）" % proc.returncode)
+
     def stop(self):
         if self.proc and self.proc.poll() is None:
+            proc_pid = self.proc.pid
             self.proc.terminate()
             self.proc = None
             try:
                 if os.path.exists(MONITOR_PID_FILE):
                     os.remove(MONITOR_PID_FILE)   # 清理陈旧 pid 文件，避免误报"后台监听运行中"
+                remove_identity(MONITOR_PID_FILE, proc_pid)
             except Exception:
                 pass
             self.info("已停止监听")
         else:
             pid, path = find_any_listener()
             if pid:
-                cmd, err = monitor_command(["--stop"])
-                if cmd:
-                    try:
-                        # 空句柄启动：--stop 结果写入 atrust.log；
-                        # 主程序的 --stop 自带按名兜底，其它目录的实例也能停掉
-                        spawn_noconsole(cmd, cwd=SCRIPT_DIR).wait(timeout=30)
-                    except Exception:
-                        pass
-                else:
-                    # 源码模式缺主程序时的兜底：按映像名结束（不会误杀别的程序）
-                    subprocess.run(["taskkill", "/IM", "atrust_autologin.exe", "/F"],
-                                   capture_output=True, creationflags=NO_WINDOW)
+                try:
+                    if path and os.path.basename(path).lower() == "atrust_autologin.exe":
+                        stopped = stop_processes_in_directory(
+                            os.path.dirname(path), ["atrust_autologin.exe"])
+                        if pid not in stopped:
+                            self.info("监听已退出或身份发生变化，未停止其它进程")
+                            return
+                    elif not matches_identity(MONITOR_PID_FILE, pid, terminate=True):
+                        self.info("无法核验监听进程身份，未停止任何进程")
+                        return
+                except OSError as exc:
+                    self.info("停止失败：%s" % exc)
+                    return
                 self.info("已停止后台监听（pid %d）%s" % (pid, self._foreign_source(path)))
             else:
                 self.info("当前没有监听在运行")
-        self.btn_start.configure(state="normal")
-        self.btn_stop.configure(state="disabled")
-        self.var_status.set("未运行")
+        self._set_listener_status(False)
 
     def _read_output(self, proc):
         try:
@@ -770,7 +849,8 @@ class App:
 
     def _drain_queue(self):
         try:
-            while True:
+            # 每次最多处理 100 条，日志突增时仍让出事件循环处理用户操作。
+            for _ in range(100):
                 item = self.msg_queue.get_nowait()
                 if item is _DIAG_DONE:      # 诊断/校准子进程结束 → 恢复界面
                     self._after_diag()
@@ -798,7 +878,14 @@ class App:
         执行期间自动隐藏本界面：校准/检测要截图、取色、模拟点击，
         界面挡在 aTrust 前面既遮挡登录页，又可能被误当成操作对象
         （09-09 用户实测：校准量到了本界面自己的按钮）。"""
-        self.save(quiet=True)
+        if self._diag_running:
+            self.info("已有诊断任务正在运行，请等待其完成")
+            return
+        if not self.save(quiet=True):
+            return
+        self._diag_running = True
+        for button in (self.btn_test, self.btn_doctor, self.btn_calibrate):
+            button.configure(state="disabled")
         self.root.withdraw()
 
         def run():
@@ -860,6 +947,9 @@ class App:
             self.root.focus_force()
         except Exception:
             pass
+        self._diag_running = False
+        for button in (self.btn_test, self.btn_doctor, self.btn_calibrate):
+            button.configure(state="normal")
         try:
             fresh = load_config()
             for key, var in self.coord_vars.items():
@@ -867,6 +957,8 @@ class App:
             self.var_design.set(", ".join(
                 str(x) for x in fresh["coords"].get("design_size", [1382, 854])))
             self._refresh_coord_snapshot()
+            self._saved_form_values = self._form_values()
+            self._on_form_change()
             self.info("坐标输入框已按配置文件当前值刷新")
         except Exception:
             pass
@@ -951,12 +1043,28 @@ class App:
         self.info("已记录 %s = (%d, %d)，记得点「保存配置」" % (var_target.get(), x, y))
 
     def info(self, msg):
+        at_bottom = self.log.yview()[1] >= 0.99
         self.log.configure(state="normal")
         self.log.insert("end", msg + "\n")
-        self.log.see("end")
+        # 仅限制界面缓存，磁盘日志保留完整记录。
+        line_count = int(self.log.index("end-1c").split(".")[0])
+        if line_count > 1001:
+            self.log.delete("1.0", "%d.0" % (line_count - 1000))
+        if at_bottom:
+            self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _clear_log(self):
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
 
     def on_close(self):
+        if self._dirty:
+            answer = messagebox.askyesnocancel(
+                "保存修改", "配置有未保存的修改，是否保存后关闭？", parent=self.root)
+            if answer is None or (answer and not self.save()):
+                return
         # v1.1.2 起：关窗 ≠ 停止。监听是独立的后台（无窗口）进程，关闭本界面后
         # 继续守着；下次打开会自动识别并显示其状态。停止请点「停止监听」。
         if FROZEN:
@@ -1000,13 +1108,21 @@ def main():
             root.iconbitmap(icon)
         except Exception:
             pass
-    app = App(root)
-    # 按内容自适应窗口大小，超出屏幕则封顶（超高部分由滚动容器承接）。
-    # 需要完整 update：update_idletasks 阶段 pack 布局尚未算完，reqwidth 会少报。
-    root.update()
+    try:
+        app = App(root)
+    except (ConfigError, CredentialError, OSError) as exc:
+        messagebox.showerror("配置读取失败", "%s\n原配置文件已保留，请先修复再打开。" % exc)
+        root.destroy()
+        return
+    # CTk geometry/minsize 使用逻辑像素，屏幕尺寸来自 Tk 的物理像素。
+    # 换算后再封顶，避免 125%/150% 缩放时窗口和操作按钮落到屏幕外。
     root.update_idletasks()
-    w = min(max(root.winfo_reqwidth(), 900), root.winfo_screenwidth() - 48)
-    h = min(max(root.winfo_reqheight(), 700), root.winfo_screenheight() - 72)
+    scale = ctk.ScalingTracker.get_window_scaling(root)
+    available_w = max(1, int((root.winfo_screenwidth() - 48) / scale))
+    available_h = max(1, int((root.winfo_screenheight() - 96) / scale))
+    root.minsize(min(720, available_w), min(520, available_h))
+    w = min(860, available_w)
+    h = min(850, available_h)
     root.geometry("%dx%d" % (w, h))
     root.protocol("WM_DELETE_WINDOW", app.on_close)
     root.mainloop()
