@@ -411,7 +411,13 @@ class WizardLayoutTests(unittest.TestCase):
                     root = tk.Tk()
                     try:
                         root.tk.call("tk", "scaling", scaling * 96 / 72)
-                        with patch.object(setup, "installed_location", return_value=installed), \
+                        # Test the full default viewport independently of the
+                        # host desktop (the Windows runner is only 1024x768).
+                        # maxsize also removes its window-manager size cap.
+                        root.maxsize(1920, 1200)
+                        with patch.object(root, "winfo_screenwidth", return_value=1920), \
+                                patch.object(root, "winfo_screenheight", return_value=1200), \
+                                patch.object(setup, "installed_location", return_value=installed), \
                                 patch.object(setup, "existing_autostart", return_value=True), \
                                 patch.object(setup, "perform_install") as install:
                             wizard = setup.Wizard(root)
@@ -437,6 +443,62 @@ class WizardLayoutTests(unittest.TestCase):
                         for identifier in root.tk.call("after", "info"):
                             root.tk.call("after", "cancel", identifier)
                         root.destroy()
+
+    def test_installer_small_desktop_keeps_actions_visible_and_options_reachable(self):
+        import tkinter as tk
+        from tkinter import ttk
+        import setup_installer as setup
+
+        def controls(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, (ttk.Label, ttk.Checkbutton, ttk.Entry, ttk.Button)):
+                    yield child
+                yield from controls(child)
+
+        self.root.withdraw()
+        for screen in ((1024, 768), (1280, 720)):
+            for scaling in (1, 1.25, 1.5):
+                for installed in (None, r"C:\Example\aTrustAutoLogin"):
+                    with self.subTest(screen=screen, scaling=scaling, upgrade=bool(installed)):
+                        root = tk.Tk()
+                        try:
+                            root.tk.call("tk", "scaling", scaling * 96 / 72)
+                            root.maxsize(*screen)
+                            with patch.object(root, "winfo_screenwidth", return_value=screen[0]), \
+                                    patch.object(root, "winfo_screenheight", return_value=screen[1]), \
+                                    patch.object(setup, "installed_location", return_value=installed), \
+                                    patch.object(setup, "existing_autostart", return_value=True), \
+                                    patch.object(setup, "perform_install") as install:
+                                wizard = setup.Wizard(root)
+                            root.update()
+                            self.assertLessEqual(root.winfo_width(), screen[0] - wizard.px(40))
+                            self.assertLessEqual(root.winfo_height(), screen[1] - wizard.px(85))
+                            page = wizard.page_main
+                            # At high DPI the screen cannot hold the full page;
+                            # the footer stays fixed and every option can scroll
+                            # fully into view, without reducing readable fonts.
+                            if scaling > 1:
+                                self.assertLess(page.canvas.yview()[1], 1.0)
+                            for control in controls(page.content):
+                                offset = control.winfo_rooty() - page.content.winfo_rooty()
+                                page.canvas.yview_moveto(offset / page.content.winfo_height())
+                                root.update()
+                                self.assertTrue(control.winfo_viewable())
+                                self.assertGreaterEqual(control.winfo_rooty(), page.canvas.winfo_rooty())
+                                self.assertLessEqual(control.winfo_rooty() + control.winfo_height(),
+                                                     page.canvas.winfo_rooty() + page.canvas.winfo_height())
+                                for button in (wizard.btn_cancel, wizard.btn_install):
+                                    self.assertGreaterEqual(button.winfo_rootx(), root.winfo_rootx())
+                                    self.assertGreaterEqual(button.winfo_rooty(), root.winfo_rooty())
+                                    self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                                         root.winfo_rootx() + root.winfo_width())
+                                    self.assertLessEqual(button.winfo_rooty() + button.winfo_height(),
+                                                         root.winfo_rooty() + root.winfo_height())
+                            install.assert_not_called()
+                        finally:
+                            for identifier in root.tk.call("after", "info"):
+                                root.tk.call("after", "cancel", identifier)
+                            root.destroy()
 
     def test_uninstaller_preview_does_not_remove_files_and_all_pages_fit(self):
         import uninstaller
