@@ -12,6 +12,7 @@
   "min_client_size": [550, 300],
   "fallback_scan_interval": 0,
   "startup_delay": 0,
+  "auto_resume_at": 0,
   "coords": {
     "username": [1059, 295],
     "password": [1059, 385],

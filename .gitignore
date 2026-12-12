@@ -1,6 +1,7 @@
 # 运行期配置（含账号密码），不要提交
 config.json
 *.pid
+*.pid.identity
 *.log
 
 # Python

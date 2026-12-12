@@ -3,8 +3,6 @@ customtkinter>=6.0.0
 
 # 可选：生成图标（build/gen_icon.py）
 Pillow>=10.0
-svglib>=1.5
-reportlab>=4.0
 
 # 可选：打包为 exe
 pyinstaller>=6.0

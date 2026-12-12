@@ -1,4 +1,6 @@
-# aTrust 自动登录助手
+# aTrust 登录助手
+
+当前正式版本：**v1.3.0**。安装包与校验文件见 [GitHub Releases](https://github.com/Smile-Arc/aTrust-autologin/releases/tag/v1.3.0)。
 
 采用 **Windows 事件钩子（SetWinEventHook）** 监听窗口激活/显示事件：只有当你把 aTrust 窗口切到前台、或它的登录页弹出/标题变化时才会被唤醒去自动登录，其余时间线程完全挂起等待事件，**空闲 CPU 占用 ≈ 0%**，不做任何轮询。
 
@@ -20,10 +22,21 @@
 
 请在 GUI 或 CLI 中设置密码；示例中的空字段只是兼容旧配置格式。
 
-图形界面顶部显示监听状态，底部固定提供保存与启停按钮，小窗口可滚动中间内容。
+图形界面采用紧凑的顶部页签，默认窗口为 840×620 逻辑像素，顶部显示后台状态。
+程序、快捷方式与卸载列表统一显示为「aTrust 登录助手」。升级会将指向当前安装的旧名称快捷方式迁移到新名称，保留原有入口选择；账号配置和开机启动标识保持兼容。
+「自动登录」集中管理账号与密码，状态卡只显示当前可用的「启动助手」或「停止助手」。
+「设置」将自动登录与客户端绑定并排展示，高级窗口定位默认折叠。
+「运行记录」让日志随窗口伸缩，只在日志内部滚动；常用检测与环境检查放在一行，「更多」只提供完整日志、程序目录与清空当前显示。自动校准与手动取点统一放在「设置 → 高级 · 窗口定位」。
+「更多」使用与主界面一致的圆角分组面板，支持方向键选择、Enter 执行、Esc 收起；点击外部、切换页面或调整窗口大小也会自动收起。
+切换页面会保留输入，修改后才显示「保存更改」栏；也可按 Ctrl+S 保存，关闭时会提示未保存的修改。
 修改账号、密码或运行设置后会提示未保存，支持 `Ctrl+S` 保存，关闭时可选择保存、放弃或取消。
-「开机启动监听」开关会立即更新启动项。坐标设置默认折叠，点击「展开设置」后可编辑。
-日志区仅缓存最近 1000 行，阅读历史时不会自动跳到末尾。「清空显示」仅清理界面内容，完整日志仍保留在 `atrust.log`。
+「设置」中的「开机启动监听」开关会立即更新启动项。窗口坐标默认折叠，点击「展开设置」后可编辑。
+日志区仅缓存最近 1000 行，阅读历史时不会自动跳到末尾。「更多 → 清空当前显示」仅清理界面内容，完整日志仍保留在 `atrust.log`。
+打包版的「停止监听」会核验安装目录并结束启动器及其监听子进程；停止失败时保留运行状态并显示原因。
+「坐标探针」点击后倒计时 3 秒，期间将鼠标移到 aTrust 目标控件；取点会按当前基准尺寸换算为窗口内坐标，
+不会记下被其他窗口遮挡的位置。记录后点击「保存更改」才会写入文件。
+配置界面、提示框、安装与卸载向导共用青绿色视觉样式；安装和卸载分别使用带箭头、减号的图标。
+安装向导提供选项、进度和完成三步，升级保留已有配置和开机启动选择；卸载向导可选择保留账号与偏好设置。
 
 - GUI 和 CLI 会使用当前 Windows 用户的 DPAPI 保存密码，写入 `password_dpapi`，并清空明文和旧的 base64 字段。DPAPI 密文只能由保存时的 Windows 用户解密；迁移到另一台电脑或另一个用户前需要重新设置密码。
 - 旧版本的 `password`/`password_b64` 仍可读取；下次通过 GUI/CLI 保存时会自动迁移。`--encode` 仅保留作旧配置迁移工具，不应被当作加密方式。
@@ -46,12 +59,13 @@
 |---|---|
 | `atrust_autologin.py` | 主脚本，事件驱动监听 + 自动登录（打包后为 `atrust_autologin.exe`） |
 | `config_gui.py` | 图形配置界面（打包后为 `config_gui.exe`） |
+| `desktop_ui.py` | 共用桌面样式、图标、提示框及可滚动安装/卸载向导组件 |
 | `config_cli.py` | 命令行配置器（打包后为 `config_cli.exe`） |
 | `setup_installer.py` / `uninstaller.py` | 安装向导 / 卸载器（打包后为 `aTrustAutoLogin_Setup.exe` / `uninstall.exe`） |
 | `config.json` | 配置文件（账号、DPAPI 密文、坐标、开关）；密码字段由 GUI/CLI 写入 |
 | `config_store.py` | 配置校验、原子写入、旧密码迁移和 Windows DPAPI 封装 |
 | `process_control.py` / `listener_identity.py` | 按完整映像路径和创建时间核验进程，避免误停其他副本 |
-| `build/` | 打包工作区（PyInstaller 资产、测试脚本、`dist/` 最终产物） |
+| `build/` | 图标、版本信息和打包脚本；本机构建输出到 `release-dist/`，构建日志及临时文件在 `release-build/` |
 | `atrust-autologin-portable-20260907.zip` | 便携版发布包 |
 
 **用户实际拿到的只有 exe**：安装版 = 1 个 `aTrustAutoLogin_Setup.exe`；便携版 = 3 个 exe + `config.json` + `使用说明.txt` + `停止后台监听.bat`，仅此而已——上面这些 `.py` 是源码，不随产物分发。
@@ -146,11 +160,11 @@ v1.2.0 起配置界面新增「**开机满 N 秒后开始监听**」输入框（
 
 ## 安装版（setup 安装程序，推荐）
 
-`aTrustAutoLogin_Setup.exe`（约 55 MB 单文件）是**标准安装程序**：双击按向导操作，全程图形化。
+`aTrustAutoLogin_Setup.exe` 是单文件安装程序：双击按向导操作，全程图形化。
 
 - **向导页**：选择安装目录（默认 `%LOCALAPPDATA%\Programs\aTrustAutoLogin`，写入 HKCU，无需管理员）→ 勾选桌面/开始菜单快捷方式、开机自启 → 进度条 → 完成；
 - **开机自启**：写 HKCU Run 键，启动的是无窗口监听程序，开机不会有任何黑窗；也可随时在配置界面勾选「开机自动启动监听」开关；
-- **卸载**：系统「设置 → 应用和功能」里会出现「aTrust 自动登录助手」，一键卸载；安装目录内也自带 `uninstall.exe`。卸载会停止后台监听、删除快捷方式与注册表项；`config.json`（含账号密码）默认一并删除，可在卸载界面勾选保留；
+- **卸载**：系统「设置 → 应用和功能」里会出现「aTrust 登录助手」；安装目录内也自带 `uninstall.exe`。卸载会停止后台监听、删除快捷方式与注册表项；`config.json`（含账号密码）默认一并删除，取消「同时删除账号与偏好设置」可保留配置；
 - **升级安装**：重新运行 setup 会保留已有 `config.json`（账号密码不丢）；
 - **静默安装/卸载**（供脚本使用）：`aTrustAutoLogin_Setup.exe /S`、`uninstall.exe /S`；
 - **图形界面全覆盖**：配置界面里可完成 账号密码/参数、启动/停止监听、检测登录页、环境自检（--doctor）、坐标校准（--calibrate）、坐标探针、开机自启开关、开机延迟监听、打开日志、打开程序目录——无需再碰命令行。
@@ -166,13 +180,44 @@ v1.2.0 起配置界面新增「**开机满 N 秒后开始监听**」输入框（
 
 **关闭配置界面不影响监听**（v1.1.2 行为修正）：旧版点 X 关窗会连后台监听一起停掉；v1.1.2 起**关闭窗口只退出界面本身**，监听以无窗口方式继续驻留后台（这正是它的设计本意）。下次打开配置界面会自动识别并显示「后台监听运行中（pid xxx）」。要停止监听请点界面上的「停止监听」按钮（关窗前后都有效）。开机自启走的也是这条无窗口路径：登录 Windows 后监听自动驻留，全程无窗。
 
-## v1.2.0 更新内容
+## v1.3.0 界面与功能更新
 
-- **界面焕新**：配置界面用 CustomTkinter 全面重写 —— 现代卡片式布局、圆角控件、浅色主题、新配色（主色 `#2563EB`），窗口过小时自动出滚动条，低分辨率/高 DPI 屏幕也能正常使用；
-- **全新图标**：蓝色渐变圆角底 + 白色盾牌对勾（Tabler Icons，MIT 授权），所有 exe 与窗口标题栏统一更换；
+- **界面焕新**：CustomTkinter 配置界面采用顶部页签、浅色卡片及青绿色强调色（主色 `#087F72`）；首页只显示一个启停动作，日志区独立伸缩，修改后才显示保存栏，高 DPI 缩放后隐藏页面和控件保持隐藏；
+- **全新图标**：原创青绿色盾牌对勾标识，安装器附下载箭头，卸载器附减号；ICO 包含 16–256 像素的十档尺寸，EXE、窗口和快捷方式保持一致；
+- **安装与卸载向导**：共用图标、配色和三步导航，明确显示升级配置保留、卸载范围、进度及失败后的重试提示；
+- **向导可读性**：正文、按钮和选项使用 11 磅字体，说明文字 10 磅并加深颜色；勾选框使用 20 像素起、随 DPI 放大的边框和粗白勾，保留整行点击及空格键切换。默认窗口完整显示安装选项，缩小窗口时可滚动浏览；
+- **快捷方式图标更新**：安装器为每种图标内容写入独立的版本化图标资源，升级时刷新已有桌面与开始菜单快捷方式，避免 Windows 沿用旧 EXE 路径的图标缓存；
 - **「开机满 N 秒后开始监听」配置项**：开机自启时，等开机满 N 秒（0~600，按系统真实运行时长 `GetTickCount64` 锚定）才开始监听，规避刚进桌面时显卡驱动未稳定的高危窗口期；该项**仅对开机自启生效**，手动/界面启动监听始终立即开始；
 - **修复关窗挂死**：v1.2.0 一度存在点 X 后进程不退出的缺陷（第三方输入法 DLL 在进程退出分离阶段阻塞，py-spy 栈实证），现改为硬终止自身，关窗即干净退出，监听驻留行为与 v1.1.2 一致；
 - **升级提示**：v1.2.0 的 Setup / 便携包界面与内部程序均有变化，老用户请重新运行 `aTrustAutoLogin_Setup.exe`（配置保留）或重新解压便携包覆盖。
+
+本地重建正式版安装包（先安装 `requirements.txt` 中的构建依赖）：
+
+```powershell
+python build/gen_icon.py
+python build/gen_assets.py
+python build/build_release.py --release
+python build/verify_release.py
+```
+
+生成 `release-dist/aTrustAutoLogin_Setup-v1.3.0.exe`、四个独立程序、`SHA256SUMS.txt` 与不含个人信息的构建清单。省略 `--release` 可构建测试安装包。
+安装器只内嵌程序与界面资源，不打包本机 `config.json`、账号或日志；构建本身不会安装或修改启动项。
+
+版本号由 `app_metadata.py` 统一维护，构建时自动生成五个 EXE 的版本资源。正式包校验覆盖内嵌程序、版本、图标与资源，并生成 SHA256 校验文件。
+
+本轮功能更新：
+
+- **诊断可取消**：检测、环境自检和坐标校准支持取消及超时终止；打包版同时清理经过完整路径核验的诊断子进程，任务结束只恢复一次界面。
+- **后台同步**：重新打开配置界面后持续同步监听状态，并跟随实际监听目录的日志；后台退出后会更新启停按钮。
+- **暂停与恢复**：设置页及系统托盘提供暂停 10／30 分钟、恢复自动登录。到期恢复由后台监听执行；监听停止期间不会执行，到下次启动时补处理。保存恢复配置失败时继续保持暂停，每 30 秒重试并记录原因。
+- **系统托盘**：双击打开配置，右键可暂停、恢复或退出监听；关闭配置窗口后仍可通过托盘操作。电脑解锁或系统恢复时补查已经打开的客户端窗口。
+- **提交结果提示**：点击登录后异步复查页面，只报告可观察的窗口变化或登录页仍在，不把页面变化当作认证成功。同一窗口仍显示登录页时暂停再次提交；更正账号密码后可停用再启用自动登录，或从托盘选择恢复以重试。短信验证仍需手动完成。
+- **客户端绑定和校准预览**：在偏好设置检测客户端，Windows 验证有效的 Sangfor 签名后显示发布者和完整路径供确认。自动校准也核验客户端身份，生成坐标预览，确认后才保存；取消保留原配置。
+- **脱敏诊断导出**：诊断页导出版本、监听状态、配置有效性与最近 250 行界面日志，遮蔽账号、密码、已知密文和本机路径。报告保存在用户选择的位置。
+- **升级回滚**：先完整释放并校验四个程序，再替换；失败恢复程序、启动项、卸载信息和快捷方式，升级保留 `config.json` 原始字节。升级前运行的监听在成功或完整回滚后恢复；回滚未完成时保留备份并提示位置。
+
+- **安装范围保护**：卸载时分别核对快捷方式目标、开机启动命令和卸载注册项所属目录，保留其他安装的入口。安装器遇到同名且指向其他安装的入口时明确报错并保留原文件。
+- **发布前修复**：补全 GUI 的 64 位进程句柄声明；首次启用开机启动可创建缺失的 Run 键；配置损坏时保持暂停，临时暂停到期不会以缓存覆盖损坏文件。
 
 ## 便携版（迁移到其它电脑）
 
@@ -195,13 +240,14 @@ v1.2.0 起配置界面新增「**开机满 N 秒后开始监听**」输入框（
 - 新机建议先在 CLI 菜单选 3 跑环境自检（`--doctor`）：检查 DPI 缩放、管理员权限（aTrust 以管理员运行时本工具也必须管理员，否则 UIPI 拦截模拟输入）、截图/取色/剪贴板（失败自动回退逐字符输入）；
 - 登录按钮位置是**运行时图像识别**，分辨率/缩放不同也能自动对准。
 
-**打包方法**（本机重建测试安装包时）：在已安装 `requirements.txt` 依赖的 Windows Python 环境执行：
+**打包方法**（重建正式安装包）：在已安装 `requirements.txt` 依赖的 Windows Python 环境执行：
 
 ```
-python build/build_release.py
+python build/build_release.py --release
+python build/verify_release.py
 ```
 
-该脚本依次生成四个程序，并将它们嵌入 `release-dist/aTrustAutoLogin_Setup-test.exe`；中间文件位于 `release-build/`。也可按以下命令分别构建组件：
+该脚本依次生成四个程序，并将它们嵌入版本化的正式安装包；中间文件位于 `release-build/`。也可按以下命令分别构建组件：
 ```
 pyinstaller --onefile --noconsole --name atrust_autologin atrust_autologin.py   # venv 3.13（无窗口后台监听）
 pyinstaller --onefile --console   --name config_cli        config_cli.py        # venv 3.13
@@ -209,11 +255,11 @@ pyinstaller --onefile --windowed  --name config_gui        config_gui.py        
 pyinstaller --onefile --windowed  --name uninstall         uninstaller.py       # venv314-gui
 pyinstaller --onefile --windowed  --name aTrustAutoLogin_Setup setup_installer.py --add-binary "dist/atrust_autologin.exe;payload" --add-binary "dist/config_gui.exe;payload" --add-binary "dist/config_cli.exe;payload" --add-binary "dist/uninstall.exe;payload"   # venv314-gui（--add-binary 必须用绝对路径）
 ```
-注意：`requirements.txt` 中 CustomTkinter/Pillow/svglib/reportlab/PyInstaller 是配置界面或构建依赖；主监听器仍只使用标准库。`build/repack_portable.py` 从 `config.example.json` 生成空凭据配置，绝不把便携目录中现有的 `config.json` 打进发布包，并在成功校验后才替换旧 ZIP。
+注意：`requirements.txt` 中 CustomTkinter/Pillow/PyInstaller 是配置界面或构建依赖；主监听器仍只使用标准库。`build/repack_portable.py` 从 `config.example.json` 生成空凭据配置，绝不把便携目录中现有的 `config.json` 打进发布包，并在成功校验后才替换旧 ZIP。
 
 ## 卸载 / 还原环境
 
-- **安装版**：系统「设置 → 应用和功能」里找「aTrust 自动登录助手」一键卸载；或双击安装目录内的 `uninstall.exe`。卸载会自动停止监听、删除快捷方式与注册表项；
+- **安装版**：系统「设置 → 应用和功能」里找「aTrust 登录助手」一键卸载；或双击安装目录内的 `uninstall.exe`。卸载会自动停止监听、删除快捷方式与注册表项；
 - **便携版**：先双击 `停止后台监听.bat`，然后整个文件夹删除即可（`config.json` 含 DPAPI 密文和账号，注意别误发他人）。
 
 卸载器只删除本软件明确拥有的文件；勾选保留配置时会留下 `config.json` 及其他用户文件。源码模式运行 `python uninstaller.py /S` 会直接拒绝执行，避免把 Python 安装目录当作卸载目标。
@@ -224,12 +270,19 @@ pyinstaller --onefile --windowed  --name aTrustAutoLogin_Setup setup_installer.p
 
 ```
 python -m unittest discover -s tests -v
-python -m compileall -q atrust_autologin.py config_store.py process_control.py config_cli.py config_gui.py setup_installer.py uninstaller.py build tests
+python -m compileall -q app_metadata.py atrust_autologin.py config_store.py process_control.py config_cli.py config_gui.py desktop_ui.py listener_tray.py setup_installer.py uninstaller.py build tests
 ```
 
 测试覆盖 DPAPI/旧配置迁移（使用 mock）、配置损坏时保留原文件、发布包凭据脱敏、发布 ZIP 原子替换、卸载保留用户文件、源码模式卸载保护，以及按完整进程映像核验后停止进程。未在真实 aTrust 登录窗口上执行自动输入，也未执行真实安装/卸载。
 
 GUI 回归测试覆盖密码显示切换、已有监听的按钮状态、过期启动回调、进程退出后的状态恢复、未保存修改与关闭取消，以及日志突增时分批处理和历史阅读位置。
+
+安装 CustomTkinter 与 Pillow 后，同一命令还会运行真实控件布局测试：三页导航保留未保存输入，
+100% / 125% / 150% 缩放后隐藏页、折叠坐标与未修改时的保存栏保持隐藏，760×540 至 1000×780 窗口下日志、启停和诊断按钮均在边界内；默认窗口设置页无需滚动，任务取消按钮可与保存栏同时使用。
+这些测试会短暂打开独立测试窗口，配置、开机启动和后台监听检测均已隔离，不读取真实账号或写入用户设置。
+未安装界面依赖时自动跳过布局测试；GitHub Actions 另设安装界面依赖的布局检查任务。
+布局测试同时覆盖安装和卸载向导的三步页面、两种窗口尺寸及提示框归属，预览过程不会执行安装或卸载。
+行为测试还覆盖坐标探针延时取点、窗口身份核验、基准尺寸换算和取点失败时保留原值。
 
 ## 排障记录
 
@@ -245,6 +298,7 @@ GUI 回归测试覆盖密码显示切换、已有监听的按钮状态、过期�
 - 新配置的密码使用 Windows 当前用户 DPAPI 保护；`config.json` 仍应视为敏感文件，不要上传、复制给其他用户或放在共享目录。
 - 旧配置中的明文/base64 密码只为兼容读取；保存后会迁移为 DPAPI。DPAPI 解密失败时程序会暂停自动登录，GUI/CLI 要求重新输入，避免把坏密文静默降级为其他字段。
 - 自动输入前默认要求窗口所属映像名为 `aTrust.exe` 或 `aTrustAgent.exe`。若实际客户端使用不同文件名，请在配置中填写可信客户端的绝对路径 `trusted_executable_path`，不要仅依靠窗口标题。
+- 部分客户端的登录窗口属于 `aTrustTray.exe`；确认文件的深信服数字签名有效后，可将 `trusted_executable_path` 设为本机该程序的完整安装路径。此设置只信任该路径，不会放行其他目录中的同名程序。
 - 该工具只是代填你本人的凭据，遇到短信二次认证等额外验证仍需手动处理。
 
 ## 关于蓝屏 0x116（重要）

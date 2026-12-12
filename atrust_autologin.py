@@ -24,10 +24,12 @@ import ctypes
 import ctypes.wintypes as wt
 import copy
 import getpass
+import subprocess
 
 from config_store import (ConfigError, CredentialError, read_config, save_config,
                           get_password as _stored_password)
 from listener_identity import write_identity, matches_identity, remove_identity
+from app_metadata import APP_NAME, APP_VERSION, LEGACY_APP_NAMES
 
 # 本文件【零第三方依赖】：不使用 pyautogui / pywin32 / pyperclip / Pillow，
 # 所有功能都用 ctypes 直调 Windows API + 标准库实现。
@@ -43,7 +45,6 @@ else:
 CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
 PID_FILE = os.path.join(SCRIPT_DIR, "atrust.pid")   # 供 clean.bat / --stop 精确结束进程
 LOG_FILE = os.path.join(SCRIPT_DIR, "atrust.log")
-APP_VERSION = "1.2.0"
 
 # PyInstaller --noconsole（或 pythonw）运行时 sys.stdout 为 None：
 # 把日志重定向到 exe 同目录的 atrust.log，双击后台运行也有迹可循。
@@ -559,7 +560,8 @@ DEFAULT_CONFIG = {
     "search_radius": 160,          # 按钮搜索半径上限(px)，超出即判定不在登录页
     "max_button_area": 60000,      # 连通域像素上限，防止大块蓝色区域拖垮搜索
     "max_screenshots_per_sec": 2,  # 每秒最多截几次图（GDI 截图开销大）
-    "startup_delay": 0             # 开机满多少秒后才开始监听（仅开机自启生效；建议 60~90）
+    "startup_delay": 0,            # 开机满多少秒后才开始监听（仅开机自启生效；建议 60~90）
+    "auto_resume_at": 0            # 临时暂停自动登录的 UTC Unix 恢复时间
 }
 
 _config_cache = {"mtime": 0, "data": None}
@@ -584,6 +586,9 @@ def load_config():
             _config_cache["failed_mtime"] = mtime
         cfg = copy.deepcopy(_config_cache["data"] or DEFAULT_CONFIG)
         cfg["enabled"] = False
+        # A stale pause deadline must never write cached settings over a
+        # malformed config when the main loop checks timed resume.
+        cfg["auto_resume_at"] = 0
         return cfg
     _config_cache["mtime"] = mtime
     _config_cache["data"] = merged
@@ -640,7 +645,7 @@ def dump_startup_diag(cfg, args):
           else ("已设(明文)" if cfg.get("password") else "未设!!"))
     coords = cfg.get("coords", {}) or {}
     log("=" * 56)
-    log("aTrust 自动登录助手 v%s · 启动诊断" % APP_VERSION)
+    log("%s v%s · 启动诊断" % (APP_NAME, APP_VERSION))
     log("程序  : %s" % exe)
     log("进程  : pid=%d frozen=%s 管理员=%s 参数=%r"
         % (os.getpid(), bool(getattr(sys, "frozen", False)),
@@ -746,7 +751,7 @@ def window_pid(hwnd):
         return 0
 
 
-_OWN_TITLE_MARKS = ("自动登录助手", "aTrust AutoLogin", "aTrustAutoLogin")
+_OWN_TITLE_MARKS = (APP_NAME, *LEGACY_APP_NAMES, "aTrust AutoLogin", "aTrustAutoLogin")
 _OWN_IMAGE_MARKS = ("atrust_autologin", "config_gui", "config_cli",
                     "aTrustAutoLogin_Setup", "uninstall")
 
@@ -1318,22 +1323,8 @@ def do_login(hwnd, cfg):
     except LoginAborted as e:
         log("登录中止：%s；等待目标窗口重新激活后重试" % e)
         return False
-    log("已点击登录按钮")
-    # 点击后 3 秒复查按钮像素：判断是否真的登进去了。
-    # 实测教训（用户日志 09-09 21:26）：点了登录后 aTrust 页面反复弹回，
-    # 旧版无此埋点，完全看不出"点了但没登录成功"。
-    try:
-        time.sleep(3)
-        px2 = button_color_at(hwnd, cfg)
-        if px2 and _color_match(px2, cfg.get("login_button_color", [28, 110, 255]),
-                                cfg.get("color_tolerance", 40)):
-            log("复查: 点击 3 秒后按钮像素=%s 仍像登录页 → 本次登录可能未成功"
-                "（密码错误/网络慢/页面变化，请留意后续事件与 aTrust 报错提示）" % (px2,))
-        else:
-            log("复查: 点击 3 秒后按钮像素=%s → 未识别到登录按钮（不代表认证成功）"
-                % (px2 or "窗口不可取色",))
-    except Exception:
-        pass
+    log("登录状态: submitted；3 秒后异步复查页面状态")
+    _schedule_login_result_check(hwnd, cfg)
     return True
 
 
@@ -1347,7 +1338,60 @@ _expensive_fail_ts = {} # hwnd -> 上次「截图级复核」失败时刻；10 �
 _skipped = 0           # 被限流丢弃的事件数（仅在 verbose 下提示一次）
 _event_count = 0       # 累计入队的候选事件数（心跳里报数，判断钩子是否活着）
 _cooldown_logs = 0     # 本轮冷却期内已打印的"冷却期跳过"条数（防刷屏，只记前 3 条）
+_pending_login_results = []  # 延迟复查不阻塞 WinEvent 消息泵
+_submitted_targets = {}  # One submission per unchanged window until explicitly resumed.
+_pause_resume_retry_at = 0.0
 _hook_refs = []        # 防止回调被 GC
+
+
+def _schedule_login_result_check(hwnd, cfg, delay=3.0):
+    # Keep only the non-secret fields needed for pixel/window status checks.
+    snapshot = {
+        "window_title_keyword": cfg.get("window_title_keyword", "aTrust"),
+        "min_client_size": list(cfg.get("min_client_size", [550, 300])),
+        "coords": {"login_button": list(cfg["coords"]["login_button"]),
+                   "design_size": list(cfg["coords"]["design_size"])},
+        "login_button_color": list(cfg.get("login_button_color", [28, 110, 255])),
+        "color_tolerance": cfg.get("color_tolerance", 40),
+    }
+    _pending_login_results.append((time.monotonic() + delay, hwnd, snapshot))
+    _submitted_targets[hwnd] = window_pid(hwnd)
+
+
+def _process_login_result_checks(now=None):
+    """Report observable post-submit state without claiming authentication success."""
+    now = time.monotonic() if now is None else now
+    waiting = []
+    for deadline, hwnd, cfg in _pending_login_results:
+        if deadline > now:
+            waiting.append((deadline, hwnd, cfg))
+            continue
+        try:
+            if not is_target_window(hwnd, cfg["window_title_keyword"],
+                                    cfg["min_client_size"]):
+                _submitted_targets.pop(hwnd, None)
+                log("登录状态: window_changed；提交后窗口已关闭或身份变化，认证结果未确认")
+            elif button_color_match(hwnd, cfg):
+                log("登录状态: login_page_still_visible；可能需检查账号密码、网络或完成二次认证；不会自动重试")
+            else:
+                log("登录状态: page_transitioned_unconfirmed；页面已变化，仍需人工确认工作台或二次认证")
+        except Exception as exc:
+            log("登录状态: check_failed（%s）；认证结果未确认" % type(exc).__name__)
+    _pending_login_results[:] = waiting
+
+
+def _refresh_submitted_targets(cfg):
+    # Cheap window/pixel checks only; never take screenshots or send input.
+    for hwnd, pid in list(_submitted_targets.items()):
+        if (window_pid(hwnd) != pid or not is_target_window(
+                hwnd, cfg.get("window_title_keyword", "aTrust"),
+                cfg.get("min_client_size", [550, 300]))):
+            _submitted_targets.pop(hwnd, None)
+        elif _USER32.GetForegroundWindow() == hwnd:
+            pixel = button_color_at(hwnd, cfg)
+            if pixel and not _color_match(pixel, cfg.get("login_button_color", [28, 110, 255]),
+                                          cfg.get("color_tolerance", 40)) and not button_color_match(hwnd, cfg):
+                _submitted_targets.pop(hwnd, None)
 
 
 def _queue_event(hwnd):
@@ -1400,7 +1444,14 @@ def handle_event(hwnd, cfg):
         return
     if not is_target_window(hwnd, cfg.get("window_title_keyword", "aTrust"),
                              cfg.get("min_client_size", [600, 400])):
+        _submitted_targets.pop(hwnd, None)
         return
+    if hwnd in _submitted_targets:
+        if _submitted_targets[hwnd] == window_pid(hwnd):
+            # A fresh event is not evidence that an authentication failure is
+            # recoverable. Require a page transition or explicit resume first.
+            return
+        _submitted_targets.pop(hwnd, None)
     if not _allow_detect(cfg):
         # 限流生效：不是直接丢弃，而是放回队列等稍后重试。
         # 登录页往往只触发一次关键事件，直接丢弃就可能漏掉这次登录；
@@ -1458,6 +1509,115 @@ def make_hook_proc():
         _queue_event(hwnd)
 
     return WINEVENTHOOKPROC(proc)
+
+
+def _queue_visible_windows(cfg, reason):
+    """Recheck already-open aTrust windows after a configuration/system transition."""
+    if not cfg.get("enabled", True):
+        return 0
+    windows = find_atrust_window(
+        cfg.get("window_title_keyword", "aTrust"), cfg.get("min_client_size", [600, 400]))
+    for hwnd in windows:
+        _queue_event(hwnd)
+    if windows:
+        log("%s：发现 %d 个已打开的 aTrust 窗口，已加入登录检查队列" %
+            (reason, len(windows)))
+    return len(windows)
+
+
+def _config_enabled_transition(previous, cfg):
+    """A disabled-to-enabled edit must not depend on a future window event."""
+    enabled = bool(cfg.get("enabled", True))
+    if enabled and not previous:
+        _submitted_targets.clear()
+        _queue_visible_windows(cfg, "自动登录已重新启用")
+    elif previous and not enabled:
+        log("自动登录已暂停；监听器仍在运行，等待重新启用或手动停止")
+    return enabled
+
+
+def _clock_resume_detected(previous_wall, previous_mono, current_wall, current_mono,
+                           threshold=5.0):
+    """Detect a system sleep/resume gap without adding another polling thread."""
+    wall_elapsed = current_wall - previous_wall
+    monotonic_elapsed = current_mono - previous_mono
+    return wall_elapsed - monotonic_elapsed >= threshold
+
+
+def _expire_timed_pause(cfg, now=None):
+    """Restore automatic login at a scheduled time while preserving all settings."""
+    global _pause_resume_retry_at
+    now = time.time() if now is None else now
+    deadline = float(cfg.get("auto_resume_at", 0) or 0)
+    if not deadline or now < deadline:
+        _pause_resume_retry_at = 0.0
+        return cfg, False
+    if time.monotonic() < _pause_resume_retry_at:
+        return cfg, False
+    updated = copy.deepcopy(cfg)
+    updated["enabled"] = True
+    updated["auto_resume_at"] = 0
+    try:
+        saved = save_config(CONFIG_PATH, updated)
+    except (OSError, ValueError) as exc:
+        # Keep listening and stay paused until the resume was persisted. Bound
+        # retries so a read-only disk cannot produce a tight loop or log flood.
+        _pause_resume_retry_at = time.monotonic() + 30.0
+        log("临时暂停到期，但恢复配置保存失败（%s）；保持暂停，30 秒后重试" % type(exc).__name__)
+        return cfg, False
+    _pause_resume_retry_at = 0.0
+    try:
+        stat = os.stat(CONFIG_PATH)
+        stamp = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        stamp = None
+    _config_cache.update(data=saved, mtime=stamp, failed_mtime=None)
+    log("临时暂停已结束，自动登录已恢复")
+    return saved, True
+
+
+def _tray_command(action):
+    if action == "open":
+        command = ([os.path.join(SCRIPT_DIR, "config_gui.exe")] if getattr(sys, "frozen", False)
+                   else [sys.executable, os.path.join(SCRIPT_DIR, "config_gui.py")])
+        subprocess.Popen(command, cwd=SCRIPT_DIR, creationflags=0x08000000,
+                         close_fds=True)
+        return
+    cfg = copy.deepcopy(load_config())
+    if action in ("pause600", "pause1800"):
+        if not cfg.get("enabled", True) and not cfg.get("auto_resume_at"):
+            log("自动登录已手动停用；请先恢复后再设置临时暂停")
+            return
+        cfg.update(enabled=False, auto_resume_at=time.time() + int(action[5:]))
+    elif action == "resume":
+        cfg.update(enabled=True, auto_resume_at=0)
+    else:
+        raise ValueError("未知托盘操作")
+    saved = save_config(CONFIG_PATH, cfg)
+    _config_cache.update(data=saved, mtime=None)
+    if action == "resume":
+        _submitted_targets.clear()
+        _queue_visible_windows(saved, "托盘恢复后补查")
+    log("已通过托盘%s自动登录" % ("恢复" if action == "resume" else "临时暂停"))
+
+
+def _start_listener_tray():
+    from listener_tray import ListenerTray
+    holder = {}
+
+    def command(action):
+        if action == "stop":
+            holder["tray"].stopping = True
+        else:
+            _tray_command(action)
+
+    folder = (os.path.join(sys._MEIPASS, "assets") if getattr(sys, "frozen", False)
+              else os.path.join(SCRIPT_DIR, "build"))
+    tray = ListenerTray(command, lambda reason: _queue_visible_windows(load_config(), reason),
+                        log, os.path.join(folder, "app_icon.ico"))
+    holder["tray"] = tray
+    atexit.register(tray.close)
+    return tray
 
 
 def install_hooks(cfg=None):
@@ -1732,7 +1892,7 @@ def find_button_in_bitmap(bmp, cfg):
     return best[1], best[2], best[3], best[4]
 
 
-def calibrate_mode(cfg):
+def calibrate_mode(cfg, preview_only=False):
     """换机器 / 换分辨率 / 换 DPI 后的自动校准。
 
     把 aTrust 打开到登录页，运行一次即可自动量出按钮位置、各控件坐标
@@ -1769,20 +1929,25 @@ def calibrate_mode(cfg):
     # aTrust 是 CEF 应用，本体窗口类名固定为 Chrome_WidgetWin_1。
     # 09-09 教训：面积最大的候选可能是别的窗口（如今已按映像名/标题排除
     # 本工具套件，这里再加一道类名保险），量错对象写出的坐标全是毒数据。
-    real = [h for h in wins if window_class(h).lower() == "chrome_widgetwin_1"]
+    real = [h for h in wins if window_class(h).lower() == "chrome_widgetwin_1"
+            and trusted_window_process(h, cfg)]
     if not real:
-        print("\n候选窗口里没有 aTrust 本体（class=Chrome_WidgetWin_1），已取消校准：")
+        print("\n候选窗口里没有身份可信的 aTrust 本体，已取消校准；请先检测并绑定客户端：")
         for h in wins:
             cw, ch = get_client_size(h)
             print("  hwnd=%-9s %-28s class=%-24s 客户区=%dx%d"
                   % (h, (window_text(h) or "?")[:26], window_class(h)[:22], cw, ch))
         return
     hwnd = real[0]
+    target_pid = window_pid(hwnd)
     activate_window(hwnd)
     time.sleep(1.2)
 
     cw, ch = get_client_size(hwnd)
     ox, oy = window_client_origin(hwnd)
+    if not target_pid or window_pid(hwnd) != target_pid or not trusted_window_process(hwnd, cfg):
+        print("校准目标身份已变化，已取消校准")
+        return
     print("\n校准目标窗口: '%s' class=%s 客户区=%dx%d"
           % ((window_text(hwnd) or "?")[:30], window_class(hwnd), cw, ch))
     bmp = grab_screen(ox, oy, cw, ch)
@@ -1830,12 +1995,18 @@ def calibrate_mode(cfg):
     print("按钮主色: RGB%s" % (color,))
     print("缩放因子: %.3f（相对设计按钮宽 %.0f）" % (scale, DESIGN_BUTTON_WIDTH))
 
-    cfg["coords"]["design_size"] = [cw, ch]
+    proposed = copy.deepcopy(cfg)
+    proposed["coords"]["design_size"] = [cw, ch]
     for k, v in pts.items():
-        cfg["coords"][k] = v
-    cfg["login_button_color"] = color
+        proposed["coords"][k] = v
+    proposed["login_button_color"] = color
+    if preview_only:
+        print("ATRUST_CALIBRATION=" + json.dumps({"coords": proposed["coords"],
+              "login_button_color": color}, ensure_ascii=True))
+        print("校准结果已生成预览，尚未保存。请返回配置界面确认。")
+        return
     try:
-        save_config(CONFIG_PATH, cfg)
+        save_config(CONFIG_PATH, proposed)
         print("\n已写入 config.json（账号密码保持不变）")
         print("现在可以启动监听了。")
     except Exception as e:
@@ -1852,7 +2023,7 @@ def _is_admin():
 
 def doctor_mode(cfg):
     """环境自检：把工具搬到新机器后，先跑这个确认各项能力是否可用"""
-    print("=== aTrust 自动登录助手 · 环境自检 ===\n")
+    print("=== %s · 环境自检 ===\n" % APP_NAME)
     ok = True
 
     print("[1] 运行环境")
@@ -1915,10 +2086,7 @@ def doctor_mode(cfg):
     if not px:
         ok = False
 
-    probe = "__atrust_probe__"
-    c_ok = clipboard_set(probe) and clipboard_get() == probe
-    print("    剪贴板     : %s" % ("OK" if c_ok else
-          "写入后回读失败 —— 将自动回退到逐字符输入，功能不受影响"))
+    print("    剪贴板     : 无需使用（账号密码通过 Unicode 输入，不改写剪贴板）")
 
     try:
         _USER32.SendInput(0, None, ctypes.sizeof(INPUT))
@@ -1956,7 +2124,7 @@ def doctor_mode(cfg):
 
     print("\n[6] 配置")
     print("    配置文件   : %s" % CONFIG_PATH)
-    print("    账号       : %s" % (cfg.get("username") or "（未填写）"))
+    print("    账号       : %s" % (_mask_account(cfg.get("username"))))
     has_pw = bool(get_password(cfg))
     print("    密码       : %s" % ("已配置" if has_pw else "（未填写）"))
     ds = cfg["coords"]["design_size"]
@@ -2001,7 +2169,7 @@ def doctor_mode(cfg):
 def selftest_mode(cfg):
     """资源安全自检：确认限流生效，并量出各项操作的真实开销"""
     global _last_detect_ts
-    print("=== aTrust 自动登录助手 · 资源安全自检 ===\n")
+    print("=== %s · 资源安全自检 ===\n" % APP_NAME)
 
     print("[1] 资源保护配置")
     for k in ("min_detect_interval", "max_detects_per_minute", "cheap_check_first",
@@ -2175,13 +2343,16 @@ def main():
     if args and args[0] == "--calibrate":
         calibrate_mode(cfg)
         return
+    if args and args[0] == "--calibrate-preview":
+        calibrate_mode(cfg, preview_only=True)
+        return
     if args and args[0] == "--doctor":
         doctor_mode(cfg)
         return
 
     if not ensure_single_instance():
         if not quiet:
-            _toast("aTrust 自动登录助手",
+            _toast(APP_NAME,
                    "监听已经在运行了，无需重复启动。\n\n%s\n\n"
                    "如需重启：先用配置界面的「停止监听」按钮，"
                    "或运行 atrust_autologin.exe --stop。"
@@ -2193,13 +2364,13 @@ def main():
     global _skipped
     install_hooks(cfg)
     dump_startup_diag(cfg, args)
-    log("aTrust 自动登录助手 v%s 已启动（事件驱动模式，空闲时 0%% CPU）" % APP_VERSION)
+    log("%s v%s 已启动（事件驱动模式，空闲时 0%% CPU）" % (APP_NAME, APP_VERSION))
     log("正在等待 aTrust 窗口激活事件...（无窗口后台驻留；"
         "停止请用 GUI 的「停止监听」或 --stop 参数）")
 
     if not quiet:
         # 双击启动的可见反馈：否则用户会以为「打开没反应」
-        _toast("aTrust 自动登录助手",
+        _toast(APP_NAME,
                "监听已在后台运行（pid %d），本程序没有窗口。\n\n"
                "检测到 aTrust 登录页时会自动填写账号密码。\n"
                "空闲时 0%% CPU，关机/重启前无需任何操作。\n\n"
@@ -2237,7 +2408,15 @@ def main():
 
     last_scan = time.monotonic()
     last_beat = time.monotonic()
-    while True:
+    previous_enabled = bool(cfg.get("enabled", True))
+    last_wall = time.time()
+    last_mono = time.monotonic()
+    try:
+        tray = _start_listener_tray()
+    except (OSError, AttributeError) as exc:
+        log("托盘未能创建（%s）；监听继续运行，可通过配置界面停止" % type(exc).__name__)
+        tray = None
+    while tray is None or not tray.stopping:
         if time.monotonic() - last_beat >= 600:
             # 每 10 分钟一次心跳：日志里若只有心跳没有事件行，
             # 说明钩子没收到 aTrust 窗口事件（标题/门槛问题一目了然）
@@ -2260,6 +2439,18 @@ def main():
                 _skipped = 0
 
         cfg = load_config()
+        current_wall = time.time()
+        cfg, _resumed = _expire_timed_pause(cfg, now=current_wall)
+        _process_login_result_checks()
+        _refresh_submitted_targets(cfg)
+        previous_enabled = _config_enabled_transition(previous_enabled, cfg)
+        if tray:
+            tray.update(previous_enabled)
+        current_mono = time.monotonic()
+        if _clock_resume_detected(last_wall, last_mono, current_wall, current_mono):
+            log("检测到系统从睡眠或休眠恢复")
+            _queue_visible_windows(cfg, "系统恢复后补查")
+        last_wall, last_mono = current_wall, current_mono
         fb = int(cfg.get("fallback_scan_interval", 0) or 0)
         if fb > 0 and time.monotonic() - last_scan >= fb:
             last_scan = time.monotonic()
@@ -2268,6 +2459,9 @@ def main():
                 _queue_event(hwnd)
 
         pump_messages(500)
+    if tray:
+        tray.close()
+    log("已通过托盘退出监听")
 
 
 if __name__ == "__main__":

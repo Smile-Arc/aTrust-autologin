@@ -81,6 +81,7 @@ def validate_config(cfg):
         "cooldown_after_login": (0, 86400, False),
         "fallback_scan_interval": (0, 86400, False),
         "startup_delay": (0, 86400, False),
+        "auto_resume_at": (0, 4102444800, False),
         "min_detect_interval": (0, 3600, False),
         "max_detects_per_minute": (1, 3600, True),
         "search_radius": (1, 4096, True),

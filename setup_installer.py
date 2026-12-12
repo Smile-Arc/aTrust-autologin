@@ -17,21 +17,26 @@ pyinstaller --onefile --windowed --name aTrustAutoLogin_Setup setup_installer.py
   --add-binary "dist/config_cli.exe;payload"     --add-binary "dist/uninstall.exe;payload"
 """
 import os
+import hashlib
+import json
 import ctypes
 import queue
 import shutil
 import subprocess
 import sys
 import threading
+import tempfile
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog
 import winreg
 
-from process_control import stop_processes_in_directory
+from process_control import stop_processes_in_directory, program_running
+from app_metadata import APP_NAME, APP_VERSION, LEGACY_APP_NAMES
+from desktop_ui import (WizardShell, ScrollArea, dialogs as messagebox,
+                        prepare_process, PRIMARY, BG, FONT, asset_path,
+                        installed_icon_name)
 
-APP_NAME = "aTrust 自动登录助手"
 APP_ID = "aTrustAutoLogin"
-APP_VERSION = "1.2.0"
 PUBLISHER = "aTrust AutoLogin"
 DEFAULT_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Programs", "aTrustAutoLogin")
@@ -70,6 +75,7 @@ DEFAULT_CONFIG = {
     "click_checkbox": False,
     "verbose": True,
     "startup_delay": 0,
+    "auto_resume_at": 0,
     "min_detect_interval": 2.0,
     "max_detects_per_minute": 20,
     "cheap_check_first": True,
@@ -123,10 +129,37 @@ def create_lnk(lnk_path, target, workdir, icon=None):
         subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                         "-Command", script],
                        creationflags=CREATE_NO_WINDOW, timeout=60,
-                       capture_output=True)
+                       capture_output=True, check=True)
     except Exception:
-        pass
-    return os.path.exists(lnk_path)
+        return False
+    created = os.path.exists(lnk_path)
+    if created:
+        try:
+            shell32 = ctypes.windll.shell32
+            shell32.SHChangeNotify.argtypes = (
+                ctypes.c_long, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_void_p)
+            shell32.SHChangeNotify.restype = None
+            shell32.SHChangeNotify(0x00002000, 0x0005, lnk_path, None)  # SHCNE_UPDATEITEM
+        except (AttributeError, OSError):
+            pass
+    return created
+
+
+def shortcut_points_to(path, target):
+    """Only migrate legacy shortcuts owned by the selected installation."""
+    script = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+              "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(%s);"
+              "[Console]::WriteLine($s.TargetPath)" % _ps_quote(path))
+    try:
+        result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                                 "-Command", script], creationflags=CREATE_NO_WINDOW,
+                                capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=20, check=True)
+        actual = result.stdout.strip()
+        return bool(actual) and os.path.normcase(os.path.abspath(actual)) == \
+            os.path.normcase(os.path.abspath(target))
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def installed_location():
@@ -136,6 +169,33 @@ def installed_location():
             return v if v else None
     except OSError:
         return None
+
+
+def existing_autostart():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            return bool(winreg.QueryValueEx(key, RUN_VALUE_NAME)[0])
+    except OSError:
+        return False
+
+
+def validate_install_target(value):
+    value = os.path.expandvars(value.strip())
+    if not value:
+        raise ValueError("请选择安装目录。")
+    if not os.path.isabs(value):
+        raise ValueError("请填写完整的安装路径，例如 C:\\Users\\…\\aTrustAutoLogin。")
+    target = os.path.abspath(value)
+    if os.path.dirname(target) == target:
+        raise ValueError("请选择一个独立文件夹，不要直接安装到磁盘根目录。")
+    if os.path.isfile(target):
+        raise ValueError("该路径是一个文件，请选择文件夹。")
+    parent = target
+    while not os.path.exists(parent):
+        parent = os.path.dirname(parent)
+    if not os.path.isdir(parent):
+        raise ValueError("安装路径的上级目录不是文件夹。")
+    return target
 
 
 def stop_running_apps(target, progress=None):
@@ -165,7 +225,7 @@ def register_uninstall(target):
 
 
 def set_autostart(enable, target):
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as k:
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH) as k:
         if enable:
             # --autostart：开机自启完全静默（不弹「已在后台运行」提示框）
             winreg.SetValueEx(k, RUN_VALUE_NAME, 0, winreg.REG_SZ,
@@ -173,8 +233,108 @@ def set_autostart(enable, target):
         else:
             try:
                 winreg.DeleteValue(k, RUN_VALUE_NAME)
-            except OSError:
+            except FileNotFoundError:
                 pass
+
+
+def _hash_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def restart_listener(target):
+    subprocess.Popen([os.path.join(target, "atrust_autologin.exe"), "--quiet"],
+                     cwd=target, stdin=None, stdout=None, stderr=None,
+                     close_fds=True, creationflags=subprocess.DETACHED_PROCESS | CREATE_NO_WINDOW)
+
+
+def _registry_key_snapshot(path):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ) as key:
+            values = []
+            index = 0
+            while True:
+                try:
+                    values.append(winreg.EnumValue(key, index))
+                    index += 1
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) == 259:  # ERROR_NO_MORE_ITEMS
+                        break
+                    raise
+            return values
+    except FileNotFoundError:
+        return None
+
+
+def _restore_registry_key(path, snapshot):
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+    except FileNotFoundError:
+        pass
+    if snapshot is not None:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
+            for name, value, kind in snapshot:
+                winreg.SetValueEx(key, name, 0, kind, value)
+
+
+def _registry_value_snapshot(path, name):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ) as key:
+            value, kind = winreg.QueryValueEx(key, name)
+            return value, kind
+    except FileNotFoundError:
+        return None
+
+
+def _restore_registry_value(path, name, snapshot):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+            try:
+                winreg.DeleteValue(key, name)
+            except FileNotFoundError:
+                pass
+    except FileNotFoundError:
+        if snapshot is None:
+            return
+    if snapshot is not None:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
+            winreg.SetValueEx(key, name, 0, snapshot[1], snapshot[0])
+
+
+def _shortcut_snapshot(shortcuts):
+    result = {}
+    for path, _target in shortcuts:
+        try:
+            with open(path, "rb") as stream:
+                result[path] = stream.read()
+        except FileNotFoundError:
+            result[path] = None
+    return result
+
+
+def _restore_shortcuts(snapshot):
+    for path, content in snapshot.items():
+        if content is None:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            continue
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".atrust-shortcut-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
 
 
 def perform_install(target, opts, progress):
@@ -186,215 +346,323 @@ def perform_install(target, opts, progress):
     if missing:
         raise RuntimeError("安装包缺少文件：%s（请重新打包）" % ", ".join(missing))
 
-    stop_running_apps(target, progress)
-
     progress(8, "创建目录：%s" % target)
     os.makedirs(target, exist_ok=True)
-
-    # 释放主程序（按大小加权推进进度条）
-    sizes = {f: os.path.getsize(os.path.join(src, f)) for f in PAYLOAD_FILES}
-    total = float(sum(sizes.values()))
-    done = 0.0
-    for i, f in enumerate(PAYLOAD_FILES):
-        progress(10 + int(60 * done / total), "释放 %s…" % f)
-        shutil.copyfile(os.path.join(src, f), os.path.join(target, f))
-        done += sizes[f]
-    progress(70, "主程序释放完成")
-
-    # 配置文件：仅在不存在时生成（升级安装保留用户账号密码）
-    cfg_path = os.path.join(target, "config.json")
-    if not os.path.exists(cfg_path):
-        import json
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
-        progress(75, "生成默认配置 config.json")
-    else:
-        progress(75, "检测到已有 config.json，保留（账号密码不丢）")
-
-    # 快捷方式（系统「桌面」「开始菜单」实际目录；失败不阻断安装）
     gui_exe = os.path.join(target, "config_gui.exe")
     shortcuts = []
-    if opts.get("desktop"):
-        ddir = shell_folder("Desktop") or os.path.join(
-            os.environ.get("USERPROFILE", os.path.expanduser("~")), "Desktop")
-        shortcuts.append((os.path.join(ddir, APP_NAME + ".lnk"), gui_exe))
-    if opts.get("startmenu"):
-        pdir = shell_folder("Programs")
-        if pdir:
-            shortcuts.append((os.path.join(pdir, APP_NAME + ".lnk"), gui_exe))
-            shortcuts.append((os.path.join(pdir, "卸载 " + APP_NAME + ".lnk"),
-                              os.path.join(target, "uninstall.exe")))
-    for i, (lnk, tgt) in enumerate(shortcuts):
-        progress(78 + i * 3, "创建快捷方式：%s" % os.path.basename(lnk))
-        create_lnk(lnk, tgt, target, icon=tgt)
-    progress(90, "快捷方式处理完成")
+    ddir = shell_folder("Desktop") or os.path.join(
+        os.environ.get("USERPROFILE", os.path.expanduser("~")), "Desktop")
+    pdir = shell_folder("Programs")
+    legacy_shortcuts = []
+    for folder, prefix, shortcut_target, selected in (
+            (ddir, "", gui_exe, opts.get("desktop")),
+            (pdir, "", gui_exe, opts.get("startmenu")),
+            (pdir, "卸载 ", os.path.join(target, "uninstall.exe"), opts.get("startmenu"))):
+        if not folder:
+            continue
+        path = os.path.join(folder, prefix + APP_NAME + ".lnk")
+        if os.path.exists(path) and not shortcut_points_to(path, shortcut_target):
+            raise OSError("同名快捷方式属于其他安装，未覆盖：%s" % path)
+        old_paths = [os.path.join(folder, prefix + name + ".lnk") for name in LEGACY_APP_NAMES]
+        owned_old_paths = [old for old in old_paths if os.path.exists(old)
+                           and shortcut_points_to(old, shortcut_target)]
+        if selected or os.path.exists(path) or owned_old_paths:
+            shortcuts.append((path, shortcut_target))
+            legacy_shortcuts.extend((old, shortcut_target) for old in owned_old_paths)
+    uninstall_before = _registry_key_snapshot(UNINSTALL_REG)
+    startup_before = _registry_value_snapshot(RUN_KEY_PATH, RUN_VALUE_NAME)
+    shortcut_before = _shortcut_snapshot(shortcuts + legacy_shortcuts)
+    stage = tempfile.mkdtemp(prefix=".atrust-install-", dir=target)
+    staged_payload = os.path.join(stage, "new")
+    backup_payload = os.path.join(stage, "old")
+    replaced = []
+    created_config = False
+    preserve_stage = False
+    listener_running = False
+    stop_attempted = False
+    try:
+        os.makedirs(staged_payload)
+        os.makedirs(backup_payload)
+        icon_source = asset_path("app_icon.ico")
+        icon_name = installed_icon_name()
+        if not icon_source or not icon_name:
+            raise RuntimeError("安装包缺少应用图标资源。")
+        sources = {name: os.path.join(src, name) for name in PAYLOAD_FILES}
+        sources[icon_name] = icon_source
+        sizes = {name: os.path.getsize(source) for name, source in sources.items()}
+        total = float(sum(sizes.values()))
+        done = 0.0
+        for index, (name, source) in enumerate(sources.items()):
+            staged = os.path.join(staged_payload, name)
+            progress(10 + int(35 * done / total), "准备并校验 %s…" % name)
+            shutil.copyfile(source, staged)
+            if os.path.getsize(source) != os.path.getsize(staged) or _hash_file(source) != _hash_file(staged):
+                raise OSError("安装文件校验失败：%s" % name)
+            done += sizes[name]
 
-    # 注册卸载信息（应用和功能可见）
-    progress(94, "注册卸载信息…")
-    register_uninstall(target)
+        # Do not stop a working listener until all four replacement files are
+        # staged and verified successfully.
+        listener_running = program_running(target, "atrust_autologin.exe")
+        stop_attempted = True
+        stop_running_apps(target, progress)
+        for index, name in enumerate(sources):
+            destination = os.path.join(target, name)
+            backup = os.path.join(backup_payload, name)
+            if os.path.exists(destination):
+                os.replace(destination, backup)
+            replaced.append((destination, backup if os.path.exists(backup) else None))
+            os.replace(os.path.join(staged_payload, name), destination)
+            progress(48 + int(27 * (index + 1) / len(PAYLOAD_FILES)),
+                     "已安全更新 %s" % name)
 
-    # 开机自启（HKCU Run，无需管理员）
-    progress(97, "设置开机自启…" if opts.get("autostart") else "跳过开机自启")
-    set_autostart(bool(opts.get("autostart")), target)
+        # Preserve config.json byte-for-byte on upgrades; only create it for a
+        # first install, and remove that new file if any later transaction step fails.
+        cfg_path = os.path.join(target, "config.json")
+        if not os.path.exists(cfg_path):
+            staged_config = os.path.join(stage, "config.json")
+            with open(staged_config, "w", encoding="utf-8") as stream:
+                json.dump(DEFAULT_CONFIG, stream, ensure_ascii=False, indent=2)
+            os.replace(staged_config, cfg_path)
+            created_config = True
+            progress(77, "生成默认配置 config.json")
+        else:
+            progress(77, "检测到已有 config.json，保留原文件")
 
-    progress(100, "安装完成")
-    return target
+        for index, (lnk, shortcut_target) in enumerate(shortcuts):
+            progress(78 + index * 3, "创建快捷方式：%s" % os.path.basename(lnk))
+            shortcut_icon = os.path.join(target, icon_name) if shortcut_target == gui_exe else shortcut_target
+            if not create_lnk(lnk, shortcut_target, target, icon=shortcut_icon):
+                raise OSError("无法创建快捷方式：%s" % os.path.basename(lnk))
+        for old_path, _shortcut_target in legacy_shortcuts:
+            os.remove(old_path)
+        progress(90, "快捷方式处理完成")
+
+        progress(94, "注册卸载信息…")
+        register_uninstall(target)
+        progress(97, "设置开机自启…" if opts.get("autostart") else "跳过开机自启")
+        set_autostart(bool(opts.get("autostart")), target)
+        if listener_running:
+            progress(99, "恢复升级前运行的监听…")
+            restart_listener(target)
+        progress(100, "安装完成")
+        return target
+    except Exception as original:
+        rollback_errors = []
+        for restore in (
+                lambda: _restore_registry_key(UNINSTALL_REG, uninstall_before),
+                lambda: _restore_registry_value(RUN_KEY_PATH, RUN_VALUE_NAME, startup_before),
+                lambda: _restore_shortcuts(shortcut_before),
+                lambda: os.remove(os.path.join(target, "config.json")) if created_config else None):
+            try:
+                restore()
+            except Exception as exc:
+                rollback_errors.append(str(exc))
+        for destination, backup in reversed(replaced):
+            try:
+                if os.path.exists(destination):
+                    os.remove(destination)
+                if backup and os.path.exists(backup):
+                    os.replace(backup, destination)
+            except Exception as exc:
+                rollback_errors.append("%s: %s" % (os.path.basename(destination), exc))
+        if rollback_errors:
+            preserve_stage = True
+        elif listener_running and stop_attempted:
+            try:
+                if not program_running(target, "atrust_autologin.exe"):
+                    restart_listener(target)
+            except Exception as exc:
+                rollback_errors.append("监听未能恢复：%s" % type(exc).__name__)
+        detail = "安装失败，已回滚本次更改：%s" % original
+        if rollback_errors:
+            detail += "；回滚有未完成项，请检查 %s（旧程序备份已保留）：" % stage + "；".join(rollback_errors)
+        raise RuntimeError(detail) from original
+    finally:
+        if not preserve_stage:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 # ---------------- 图形向导 ----------------
 
 class Wizard:
-    BG = "#f5f6f8"
-
     def __init__(self, root):
         self.root = root
-        root.title("%s · 安装向导" % APP_NAME)
-        root.resizable(False, False)
-        root.configure(bg=self.BG)
-        root.geometry("560x420")
-
-        self.var_path = tk.StringVar(value=installed_location() or DEFAULT_DIR)
         self.upgrading = bool(installed_location())
+        self.var_path = tk.StringVar(value=installed_location() or DEFAULT_DIR)
         self.var_desktop = tk.BooleanVar(value=True)
         self.var_startmenu = tk.BooleanVar(value=True)
-        self.var_autostart = tk.BooleanVar(value=False)
+        self.var_autostart = tk.BooleanVar(value=existing_autostart())
         self.var_launch = tk.BooleanVar(value=True)
-
         self.msg_queue = queue.Queue()
         self.installed_target = None
-
+        self._installing = False
+        self.error = tk.StringVar(value="")
+        self.shell = WizardShell(root, "安装登录助手", "简单设置，后台守候每一次登录。",
+                                 ("安装选项", "安装程序", "开始使用"), APP_VERSION)
+        self.px = self.shell.px
         self.page_main = self._build_main_page()
         self.page_prog = self._build_progress_page()
         self.page_done = self._build_done_page()
-        self._show(self.page_main)
+        self.btn_cancel = ttk.Button(self.shell.actions, text="取消", style="Secondary.TButton",
+                                     command=self._on_close)
+        self.btn_cancel.grid(row=0, column=1, padx=(0, self.px(10)))
+        self.btn_install = ttk.Button(self.shell.actions, style="Primary.TButton", command=self._begin,
+                                      text="升级并保留配置" if self.upgrading else "开始安装")
+        self.btn_install.grid(row=0, column=2)
+        self.shell.show_page(self.page_main, 0)
+        self.shell.status.set("已安装版本将原位升级" if self.upgrading else "安装到当前 Windows 用户")
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(150, self._drain)
 
-    # ---- 页面构建 ----
-    def _head(self, parent, title, sub):
-        ttk.Label(parent, text=title, font=("Microsoft YaHei UI", 14, "bold")
-                  ).pack(anchor="w", padx=24, pady=(20, 2))
-        ttk.Label(parent, text=sub, foreground="#6b7280", wraplength=500,
-                  justify="left").pack(anchor="w", padx=24, pady=(0, 12))
+    def _label(self, parent, text, row, style="Muted.Card.TLabel", pady=0):
+        label = ttk.Label(parent, text=text, style=style, wraplength=self.px(430), justify="left")
+        label.grid(row=row, column=0, sticky="ew", pady=pady)
+        label.bind("<Configure>", lambda event: label.configure(wraplength=max(1, event.width)))
+        return label
 
     def _build_main_page(self):
-        f = ttk.Frame(self.root)
-        self._head(f, "欢迎使用 %s v%s" % (APP_NAME, APP_VERSION),
-                   "把 aTrust 登录助手安装到本机：后台监听（无窗口）+ 图形配置界面。\n"
-                   + ("检测到已安装，将继续升级安装（保留你的账号密码）。"
-                      if self.upgrading else
-                      "安装后可从「应用和功能」一键卸载。"))
-        row = ttk.Frame(f)
-        row.pack(fill="x", padx=24)
-        ttk.Label(row, text="安装目录：").pack(side="left")
-        ttk.Entry(row, textvariable=self.var_path, width=44).pack(
-            side="left", fill="x", expand=True, padx=(0, 8))
-        ttk.Button(row, text="浏览…", command=self._browse).pack(side="left")
-
-        opts = ttk.LabelFrame(f, text=" 安装选项 ")
-        opts.pack(fill="x", padx=24, pady=14)
-        ttk.Checkbutton(opts, text="创建桌面快捷方式",
-                        variable=self.var_desktop).pack(anchor="w", padx=10, pady=3)
-        ttk.Checkbutton(opts, text="创建开始菜单快捷方式（含卸载入口）",
-                        variable=self.var_startmenu).pack(anchor="w", padx=10, pady=3)
-        ttk.Checkbutton(opts, text="开机自动启动后台监听（无窗口，可随时在界面里更改）",
-                        variable=self.var_autostart).pack(anchor="w", padx=10, pady=3)
-
-        ttk.Button(f, text="开始安装", command=self._begin).pack(pady=6)
-        ttk.Label(f, text="aTrust 登录页出现时自动填入账号密码并点击登录；\n"
-                          "若 aTrust 以管理员运行，请在安装目录右键「以管理员身份运行」配置界面。",
-                  foreground="#8a9099", wraplength=500, justify="left").pack(
-            anchor="w", padx=24, pady=(6, 0))
-        return f
+        px = self.px
+        page = ScrollArea(self.shell.page_host, px)
+        card = self.shell.card(page.content, "安装位置")
+        self._label(card, "检测到已有安装，账号、密码和偏好设置会完整保留。" if self.upgrading
+                    else "默认安装到个人目录，无需管理员权限。", 1, pady=(0, px(8)))
+        path_row = ttk.Frame(card, style="Card.TFrame")
+        path_row.grid(row=2, column=0, sticky="ew")
+        path_row.grid_columnconfigure(0, weight=1)
+        self.entry_path = ttk.Entry(path_row, textvariable=self.var_path, style="Suite.TEntry",
+                                    font=(FONT, 11))
+        self.entry_path.grid(row=0, column=0, sticky="ew", padx=(0, px(8)))
+        ttk.Button(path_row, text="浏览", style="Secondary.TButton", command=self._browse).grid(row=0, column=1)
+        options = self.shell.card(page.content, "按你的习惯设置", 1)
+        for index, (title, description, variable) in enumerate((
+                ("桌面快捷方式", "在桌面快速打开配置界面。", self.var_desktop),
+                ("开始菜单入口", "包含配置界面和卸载入口。", self.var_startmenu),
+                ("开机启动监听", "登录 Windows 后自动运行，可在偏好设置中调整。", self.var_autostart))):
+            item = ttk.Frame(options, style="Card.TFrame")
+            item.grid(row=index+1, column=0, sticky="ew", pady=(0, px(6)))
+            item.grid_columnconfigure(0, weight=1)
+            ttk.Checkbutton(item, text=title, variable=variable, style="Suite.TCheckbutton").grid(
+                row=0, column=0, sticky="ew")
+            self._label(item, description, 1)
+        error_label = ttk.Label(page.content, textvariable=self.error, foreground="#C24140",
+                                 style="Suite.TLabel", wraplength=px(430), justify="left")
+        error_label.grid(row=2, column=0, sticky="ew", pady=(0, px(8)))
+        error_label.bind("<Configure>", lambda event: error_label.configure(wraplength=max(1,event.width)))
+        return page
 
     def _build_progress_page(self):
-        f = ttk.Frame(self.root)
-        self._head(f, "正在安装…", "请不要关闭本窗口，过程通常在几秒内完成。")
-        self.bar = ttk.Progressbar(f, length=480, maximum=100)
-        self.bar.pack(padx=24, pady=8)
-        self.var_prog = tk.StringVar(value="准备中…")
-        ttk.Label(f, textvariable=self.var_prog, foreground="#6b7280").pack(
-            anchor="w", padx=24, pady=6)
-        return f
+        page = ScrollArea(self.shell.page_host, self.px)
+        card = self.shell.card(page.content, "正在准备你的登录助手")
+        self.var_percent = tk.StringVar(value="0%")
+        ttk.Label(card, textvariable=self.var_percent, style="Title.Suite.TLabel",
+                  background="white", foreground=PRIMARY).grid(row=1, column=0, sticky="w", pady=self.px(18))
+        self.bar = ttk.Progressbar(card, maximum=100, style="Suite.Horizontal.TProgressbar")
+        self.bar.grid(row=2, column=0, sticky="ew", pady=(0, self.px(18)))
+        self.var_prog = tk.StringVar(value="准备安装…")
+        ttk.Label(card, textvariable=self.var_prog, style="Muted.Card.TLabel",
+                  wraplength=self.px(430)).grid(row=3, column=0, sticky="ew")
+        self._label(card, "请稍候，完成后会自动进入下一步。", 4, pady=(self.px(20),0))
+        return page
 
     def _build_done_page(self):
-        f = ttk.Frame(self.root)
-        self._head(f, "安装完成", "%s v%s 已安装并注册，可在系统「应用和功能」中卸载。"
-                   % (APP_NAME, APP_VERSION))
+        page = ScrollArea(self.shell.page_host, self.px)
+        card = self.shell.card(page.content, "一切准备就绪")
+        self._label(card, "打开登录助手，确认账号后即可启动监听。关闭配置窗口，后台仍会继续守候。", 1)
         self.var_done_path = tk.StringVar(value="")
-        ttk.Label(f, textvariable=self.var_done_path, foreground="#6b7280",
-                  wraplength=500, justify="left").pack(anchor="w", padx=24, pady=4)
-        ttk.Checkbutton(f, text="立即打开配置界面（填入账号密码后即可使用）",
-                        variable=self.var_launch).pack(anchor="w", padx=24, pady=8)
-        ttk.Button(f, text="完成", command=self._finish).pack(pady=6)
-        return f
-
-    def _show(self, page):
-        for p in (self.page_main, self.page_prog, self.page_done):
-            p.pack_forget()
-        page.pack(fill="both", expand=True)
+        path_label = ttk.Label(card, textvariable=self.var_done_path, style="Muted.Card.TLabel",
+                               wraplength=self.px(430))
+        path_label.grid(row=2, column=0, sticky="ew", pady=self.px(18))
+        path_label.bind("<Configure>", lambda event: path_label.configure(wraplength=max(1,event.width)))
+        ttk.Checkbutton(card, text="完成后打开登录助手", variable=self.var_launch,
+                         style="Suite.TCheckbutton").grid(row=3, column=0, sticky="w")
+        info = self.shell.card(page.content, "接下来怎么用", 1)
+        self._label(info, "01  确认账号与密码\n02  点击「启动监听」\n03  短信等二次认证仍需手动完成", 1)
+        return page
 
     def _browse(self):
-        d = filedialog.askdirectory(initialdir=self.var_path.get() or DEFAULT_DIR,
-                                    title="选择安装目录")
-        if d:
-            self.var_path.set(os.path.join(d, "aTrustAutoLogin")
-                              if os.path.basename(d).lower() != "atrustautologin" else d)
+        directory = filedialog.askdirectory(parent=self.root,
+            initialdir=self.var_path.get() or DEFAULT_DIR, title="选择安装位置")
+        if directory:
+            self.var_path.set(os.path.join(directory, "aTrustAutoLogin")
+                              if os.path.basename(directory).lower() != "atrustautologin" else directory)
 
     def _begin(self):
-        target = os.path.abspath(os.path.expandvars(self.var_path.get().strip()))
-        if not target:
-            messagebox.showerror("无法安装", "请填写安装目录。")
+        if self._installing:
             return
-        parent = os.path.dirname(target)
-        if not os.path.isdir(parent):
-            messagebox.showerror("无法安装", "上级目录不存在：%s" % parent)
+        try:
+            target = validate_install_target(self.var_path.get())
+        except ValueError as exc:
+            self.error.set(str(exc))
+            self.entry_path.focus_set()
             return
         if target.lower().startswith(("c:\\program files", "c:\\windows")):
-            if not messagebox.askyesno(
-                    "建议", "写入该目录需要管理员权限，可能出现安装失败。\n"
-                            "建议使用默认目录（%%LOCALAPPDATA%%\\Programs）。\n\n仍要继续吗？"):
+            if not messagebox.askyesno("确认安装位置", "这个位置可能需要管理员权限。\n"
+                                      "推荐使用个人目录。是否继续安装到：\n" + target, parent=self.root):
                 return
-        opts = {"desktop": bool(self.var_desktop.get()),
-                "startmenu": bool(self.var_startmenu.get()),
+        self.error.set("")
+        self._installing = True
+        self.shell.title.configure(text="正在安装")
+        self.shell.subtitle.configure(text="正在更新程序，已有配置会保留。" if self.upgrading
+                                       else "这通常只需要几秒钟。")
+        self.shell.show_page(self.page_prog, 1)
+        self.btn_install.configure(state="disabled", text="安装中…")
+        self.btn_cancel.configure(state="disabled")
+        self.shell.status.set("正在安装，请稍候")
+        opts = {"desktop": bool(self.var_desktop.get()), "startmenu": bool(self.var_startmenu.get()),
                 "autostart": bool(self.var_autostart.get())}
-        self._show(self.page_prog)
-        threading.Thread(target=self._worker, args=(target, opts),
-                         daemon=True).start()
+        threading.Thread(target=self._worker, args=(target, opts), daemon=True).start()
 
     def _worker(self, target, opts):
         try:
-            perform_install(target, opts, lambda p, m: self.msg_queue.put(("p", p, m)))
-            self.msg_queue.put(("ok", target, None))
-        except Exception as e:
-            self.msg_queue.put(("err", None, str(e)))
+            perform_install(target, opts, lambda p,m: self.msg_queue.put(("p",p,m)))
+            self.msg_queue.put(("ok",target,None))
+        except Exception as exc:
+            self.msg_queue.put(("err",None,str(exc)))
 
     def _drain(self):
         try:
-            while True:
+            for _ in range(100):
                 kind, a, b = self.msg_queue.get_nowait()
                 if kind == "p":
                     self.bar["value"] = a
-                    self.var_prog.set("%d%%  %s" % (a, b or ""))
+                    self.var_percent.set("%d%%" % a)
+                    self.var_prog.set(b or "")
                 elif kind == "ok":
+                    self._installing = False
                     self.installed_target = a
-                    self.var_done_path.set("安装目录：%s" % a)
-                    self._show(self.page_done)
+                    self.var_done_path.set("安装位置\n" + a)
+                    self.shell.title.configure(text="安装完成")
+                    self.shell.subtitle.configure(text="你的登录助手已经准备好了。")
+                    self.shell.show_page(self.page_done, 2)
+                    self.btn_cancel.grid_remove()
+                    self.btn_install.configure(state="normal", text="完成", command=self._finish)
+                    self.shell.status.set("账号配置已保留" if self.upgrading else "安装成功")
                 elif kind == "err":
-                    messagebox.showerror("安装失败", b)
-                    self._show(self.page_main)
+                    self._installing = False
+                    self.error.set("安装未完成：" + b + "\n请检查安装位置和文件权限后重试。")
+                    self.shell.show_page(self.page_main, 0)
+                    self.shell.title.configure(text="安装未完成")
+                    self.btn_install.configure(state="normal", text="重试安装")
+                    self.btn_cancel.configure(state="normal")
+                    self.shell.status.set("设置已保留，可重试")
         except queue.Empty:
             pass
         self.root.after(150, self._drain)
 
+    def _on_close(self):
+        if self._installing:
+            self.shell.status.set("正在写入程序，请等待安装完成。")
+            return
+        self.root.destroy()
+
     def _finish(self):
         if self.installed_target and self.var_launch.get():
             try:
-                subprocess.Popen([os.path.join(self.installed_target, "config_gui.exe")],
-                                 cwd=self.installed_target,
-                                 creationflags=subprocess.DETACHED_PROCESS,
-                                 close_fds=True)
-            except Exception as e:
-                messagebox.showwarning("启动失败", "无法启动配置界面：%s" % e)
+                subprocess.Popen([os.path.join(self.installed_target,"config_gui.exe")],
+                    cwd=self.installed_target, creationflags=subprocess.DETACHED_PROCESS,close_fds=True)
+            except OSError as exc:
+                messagebox.showerror("无法打开登录助手", str(exc), parent=self.root)
+                return
         self.root.destroy()
 
     def run(self):
@@ -417,10 +685,7 @@ def install_silent():
 def main():
     if is_silent():
         sys.exit(install_silent())
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
+    prepare_process("setup")
     root = tk.Tk()
     Wizard(root).run()
 

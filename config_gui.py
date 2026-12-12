@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-aTrust 自动登录助手 - 图形配置界面（v1.2.0，CustomTkinter 重制版）
+aTrust 登录助手 - 图形配置界面（CustomTkinter）
 =================================================================
 不用手改 JSON：在这里填账号密码、一键启停监听、检测登录页、校准点击坐标，
 还可配置「开机满多少秒后开始监听」（仅开机自启时生效）。
@@ -11,24 +11,31 @@ aTrust 自动登录助手 - 图形配置界面（v1.2.0，CustomTkinter 重制�
 """
 
 import atexit
+import base64
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import queue
 import winreg
+import time
 
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog
 
 import customtkinter as ctk
+from app_metadata import APP_NAME, APP_VERSION
+from desktop_ui import asset_path, prepare_process, dialogs as messagebox
 
 from config_store import (ConfigError, CredentialError, get_password, read_config,
-                          save_config as write_config, set_password)
-from process_control import stop_processes_in_directory
+                          save_config as write_config, set_password, validate_config)
+from process_control import stop_processes_in_directory, stop_descendant_processes
 from listener_identity import matches_identity, remove_identity
 
 # PyInstaller 打包（frozen）模式下 __file__ 指向临时解压目录，
@@ -98,7 +105,6 @@ _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
 # ---------------- 开机自启（HKCU Run 键；主程序无窗口，开机静默启动无黑窗） ----------------
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "aTrustAutoLogin"
-APP_VERSION = "1.2.0"
 
 # ---------------- 全机查找监听实例（跨目录兜底） ----------------
 # 互斥量全机唯一，但 pid 文件只在各自 exe 目录：安装版与便携版并存时，
@@ -109,6 +115,14 @@ _TH32CS_SNAPPROCESS = 0x00000002
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 # 显式 restype：失败返回 None（默认 c_int 会把失败句柄 -1 误当有效值）
 _KERNEL32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+_KERNEL32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+_KERNEL32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_KERNEL32.OpenProcess.restype = wt.HANDLE
+_KERNEL32.QueryFullProcessImageNameW.argtypes = [
+    wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+_KERNEL32.QueryFullProcessImageNameW.restype = wt.BOOL
+_KERNEL32.CloseHandle.argtypes = [wt.HANDLE]
+_KERNEL32.CloseHandle.restype = wt.BOOL
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -128,17 +142,23 @@ class _PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
+for _function in (_KERNEL32.Process32FirstW, _KERNEL32.Process32NextW):
+    _function.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _function.restype = wt.BOOL
+
+
 def _process_image_path(pid):
     h = _KERNEL32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return ""
-    buf = ctypes.create_unicode_buffer(1024)
-    size = wt.DWORD(1024)
-    val = ""
-    if _KERNEL32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-        val = buf.value
-    _KERNEL32.CloseHandle(h)
-    return val
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wt.DWORD(len(buf))
+        if _KERNEL32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        _KERNEL32.CloseHandle(h)
 
 
 def find_any_listener():
@@ -213,13 +233,13 @@ def set_autostart(enable):
     cmd = autostart_command()
     if enable and not cmd:
         return False, "未找到可用的启动方式（打包版缺主程序，或源码模式缺 pythonw）"
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as k:
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH) as k:
         if enable:
             winreg.SetValueEx(k, RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
         else:
             try:
                 winreg.DeleteValue(k, RUN_VALUE_NAME)
-            except OSError:
+            except FileNotFoundError:
                 pass
     return True, cmd or ""
 
@@ -286,6 +306,7 @@ DEFAULTS = {
     "min_client_size": [550, 300],
     "fallback_scan_interval": 0,
     "startup_delay": 0,
+    "auto_resume_at": 0,
     "auto_correct": True,
     "min_detect_interval": 2.0,
     "max_detects_per_minute": 20,
@@ -317,18 +338,9 @@ def decode_password(cfg):
 
 
 def _window_icon_path():
-    """窗口图标：打包版从 _MEIPASS/assets 取（构建时 --add-binary 注入）；
+    """窗口图标：打包版从 _MEIPASS/assets 取（构建时注入）；
     源码模式依次找本目录与 build/。找不到返回 None（用默认图标）。"""
-    if FROZEN:
-        p = os.path.join(getattr(sys, "_MEIPASS", ""), "assets", "app_icon.ico")
-        return p if os.path.exists(p) else None
-    for cand in (
-        os.path.join(SCRIPT_DIR, "app_icon.ico"),
-        os.path.join(os.path.dirname(SCRIPT_DIR), "build", "app_icon.ico"),
-    ):
-        if os.path.exists(cand):
-            return cand
-    return None
+    return asset_path("app_icon.ico")
 
 
 def _fmt_seconds(v):
@@ -339,24 +351,149 @@ def _fmt_seconds(v):
         return "0"
     return str(int(f)) if f == int(f) else ("%g" % f)
 
-# ---------------- 配色（浅色主题） ----------------
-C_BG = "#EEF1F6"          # 窗口底
-C_CARD = "#FFFFFF"        # 卡片底
-C_PRIMARY = "#2563EB"     # 主色（蓝）
-C_PRIMARY_HOVER = "#1D4ED8"
-C_PRIMARY_SOFT = "#EFF4FF"
-C_DANGER = "#DC2626"
-C_DANGER_HOVER = "#B91C1C"
-C_SUCCESS = "#15803D"
-C_WARNING = "#92400E"
-C_GRAY_BTN = "#F1F5F9"
-C_GRAY_BTN_HOVER = "#E2E8F0"
-
-# 诊断/校准子进程结束的哨兵（走 msg_queue 通知主线程恢复界面 + 回读坐标）
+# ---------------- 界面配色 ----------------
+C_BG = "#F6F8FA"
+C_CARD = "#FFFFFF"
+C_SIDEBAR = "#EDF2F4"
+C_BORDER = "#E3E9ED"
+C_PRIMARY = "#087F72"
+C_PRIMARY_HOVER = "#06665C"
+C_PRIMARY_SOFT = "#E2F2ED"
+C_DANGER = "#C24140"
+C_DANGER_HOVER = "#A83232"
+C_SUCCESS = "#087F5B"
+C_WARNING = "#9A6700"
+C_GRAY_BTN = "#F0F4F6"
+C_GRAY_BTN_HOVER = "#E5ECEF"
+C_TEXT = "#182B35"
+C_SUB = "#5C707C"
+C_HINT = "#71838D"
 _DIAG_DONE = object()
-C_TEXT = "#1F2329"
-C_SUB = "#6B7280"
-C_HINT = "#64748B"
+
+
+def probe_design_point(cfg, point, design_size):
+    """Convert a visible, trusted client's screen point to design coordinates."""
+    import atrust_autologin as core
+
+    dw, dh = design_size
+    if dw <= 0 or dh <= 0:
+        raise ValueError("基准尺寸必须大于 0")
+    x, y = point
+    hit = core._USER32.WindowFromPoint(wt.POINT(x, y))
+    hwnd = core._USER32.GetAncestor(hit, 2) if hit else None
+    if (not core.is_target_window(hwnd, cfg.get("window_title_keyword", "aTrust"))
+            or not core.trusted_window_process(hwnd, cfg)):
+        raise ValueError("请将鼠标移到可信 aTrust 窗口内，避开本工具或其他遮挡窗口")
+    ox, oy = core.window_client_origin(hwnd)
+    cw, ch = core.get_client_size(hwnd)
+    if not (ox <= x < ox + cw and oy <= y < oy + ch):
+        raise ValueError("请将鼠标移到 aTrust 窗口内容区域")
+    return (min(dw - 1, round((x - ox) * dw / cw)),
+            min(dh - 1, round((y - oy) * dh / ch)))
+
+
+def verify_sangfor_signature(path):
+    """Return a verified Sangfor signer subject; never trust by filename alone."""
+    if not os.path.isabs(path):
+        raise ValueError("客户端映像路径不是绝对路径")
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not powershell:
+        raise RuntimeError("找不到 Windows PowerShell，无法验证客户端数字签名")
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$s=Get-AuthenticodeSignature -LiteralPath $env:ATRUST_TARGET_IMAGE;"
+        "if ($s.Status.ToString() -ne 'Valid' -or $null -eq $s.SignerCertificate) { exit 2 };"
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "[Console]::WriteLine($s.SignerCertificate.Subject)"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+        creationflags=NO_WINDOW,
+        env=dict(os.environ, ATRUST_TARGET_IMAGE=os.path.abspath(path)))
+    if result.returncode:
+        raise ValueError("Windows 未能验证该程序的有效数字签名")
+    subject = (result.stdout or "").strip().splitlines()[-1:]
+    subject = subject[0] if subject else ""
+    if "sangfor technologies inc." not in subject.casefold():
+        raise ValueError("签名发布者不是 Sangfor Technologies Inc.")
+    return subject
+
+
+def discover_signed_sangfor_clients(cfg):
+    """Find visible aTrust-titled clients and accept only valid Sangfor signatures."""
+    import atrust_autologin as core
+
+    keyword = cfg.get("window_title_keyword", "aTrust")
+    minimum = cfg.get("min_client_size", [550, 300])
+    candidates = {}
+    for row in core.list_windows_by_keyword(keyword):
+        hwnd = row["hwnd"]
+        if row.get("own") or row.get("iconic") or row.get("cloaked"):
+            continue
+        if not core.is_target_window(hwnd, keyword, minimum):
+            continue
+        pid = core.window_pid(hwnd)
+        path = core._process_image_path(pid) if pid else ""
+        if not path:
+            continue
+        path = os.path.abspath(path)
+        if path in candidates:
+            continue
+        try:
+            subject = verify_sangfor_signature(path)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            continue
+        candidates[path] = {"path": path, "signer": subject, "title": row.get("title", "")}
+    return list(candidates.values())
+
+
+def _line_icon(name, color, size=20):
+    """Draw original line icons at 3x resolution for crisp DPI scaling."""
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGBA", (72, 72))
+    draw = ImageDraw.Draw(image)
+    def line(points):
+        draw.line([(x * 3, y * 3) for x, y in points], fill=color, width=5, joint="curve")
+    if name == "connection":
+        draw.rounded_rectangle((9, 12, 63, 48), radius=6, outline=color, width=5)
+        line([(12, 16), (12, 20), (7, 20), (17, 20)])
+    elif name == "settings":
+        for y, x in ((6, 9), (12, 16), (18, 10)):
+            line([(4, y), (20, y)])
+            draw.ellipse(((x - 2) * 3, (y - 2) * 3, (x + 2) * 3, (y + 2) * 3),
+                         fill=C_SIDEBAR, outline=color, width=4)
+    elif name == "activity":
+        line([(3, 13), (7, 13), (10, 6), (14, 19), (17, 11), (21, 11)])
+    elif name == "shield":
+        line([(12, 3), (20, 6), (20, 12), (18, 17), (12, 21), (6, 17), (4, 12), (4, 6), (12, 3)])
+        line([(8, 12), (11, 15), (16, 9)])
+    elif name == "file":
+        line([(6, 3), (15, 3), (19, 7), (19, 21), (6, 21), (6, 3)])
+        line([(14, 3), (14, 8), (19, 8)])
+        line([(9, 12), (16, 12)])
+        line([(9, 16), (16, 16)])
+    elif name == "folder":
+        line([(3, 7), (3, 4), (10, 4), (13, 7), (21, 7), (21, 20), (3, 20), (3, 7), (21, 7)])
+    elif name == "clear":
+        line([(4, 6), (20, 6)])
+        line([(9, 6), (9, 3), (15, 3), (15, 6)])
+        line([(6, 6), (7, 21), (17, 21), (18, 6)])
+        line([(10, 10), (10, 17)])
+        line([(14, 10), (14, 17)])
+    return ctk.CTkImage(light_image=image, dark_image=image, size=(size, size))
+
+
+def _brand_icon():
+    path = asset_path("app_icon_256.png")
+    if path:
+        from PIL import Image
+        with Image.open(path) as image:
+            mark = image.copy()
+        return ctk.CTkImage(light_image=mark, dark_image=mark, size=(44, 44))
+    return _line_icon("shield", C_PRIMARY, 36)
 
 
 class App:
@@ -366,78 +503,169 @@ class App:
         self.proc = None
         self.msg_queue = queue.Queue()
         self._diag_running = False
+        self._diag_cancel = threading.Event()
+        self._diag_proc = None
+        self._diag_lock = threading.Lock()
+        self._close_after_diag = False
         self._dirty = False
+        self._external_listener = None
+        self._log_tail_active = False
 
-        root.title("aTrust 自动登录助手 v%s" % APP_VERSION)
+        root.title(APP_NAME)
         root.configure(fg_color=C_BG)
-        root.minsize(720, 520)
+        root.minsize(760, 540)
         root.grid_columnconfigure(0, weight=1)
-        root.grid_rowconfigure(1, weight=1)
-        # 高 DPI 下 CTk 控件较大，内容总高可能超过屏幕：全部放进滚动容器，
-        # 小屏（1080p + 125% 缩放）也能完整操作
-        self.body = ctk.CTkScrollableFrame(root, fg_color=C_BG, corner_radius=0)
-        self.body.grid(row=1, column=0, sticky="nsew")
-        self.body.grid_columnconfigure(0, weight=1)
-
-        self.font_title = ctk.CTkFont(family="Microsoft YaHei UI", size=19, weight="bold")
-        self.font_h = ctk.CTkFont(family="Microsoft YaHei UI", size=13, weight="bold")
+        root.grid_rowconfigure(2, weight=1)
+        self.font_title = ctk.CTkFont(family="Microsoft YaHei UI", size=22, weight="bold")
+        self.font_hero = ctk.CTkFont(family="Microsoft YaHei UI", size=19, weight="bold")
+        self.font_h = ctk.CTkFont(family="Microsoft YaHei UI", size=15, weight="bold")
         self.font_body = ctk.CTkFont(family="Microsoft YaHei UI", size=13)
         self.font_small = ctk.CTkFont(family="Microsoft YaHei UI", size=12)
-        self.font_mono = ctk.CTkFont(family="Consolas", size=12)
+        self.font_mono = ctk.CTkFont(family="Consolas", size=13)
+        self.font_log = ctk.CTkFont(family="Microsoft YaHei UI", size=12)
+        self.icons = {name: _line_icon(name, C_SUB) for name in ("connection", "settings", "activity")}
+        self.icons_active = {name: _line_icon(name, C_PRIMARY) for name in self.icons}
+        self.shield_icon = _brand_icon()
 
+        self._build_shell()
         self._build_header()
+        self._build_connection_card()
         self._build_cred_card()
         self._build_run_card()
+        self._build_trust_card()
         self._build_coord_card()
+        self._build_tools_card()
         self._build_log_card()
         self._build_actions()
+        self._show_page("connection")
         self._form_vars = [self.var_user, self.var_pass, self.var_enabled,
-                           self.var_delay, *self.coord_vars.values(), self.var_design]
+                           self.var_delay, *self.coord_vars.values(), self.var_design,
+                           self.var_trusted_path]
         self._saved_form_values = self._form_values()
         for variable in self._form_vars:
             variable.trace_add("write", self._on_form_change)
         root.bind("<Control-s>", self._save_shortcut)
-
+        root.after(400, self._check_external_monitor)
         root.after(150, self._drain_queue)
 
-    # ---------------- 界面 ----------------
-    def _card(self, row, title):
-        """白底圆角卡片 + 蓝色小节标题，返回卡片容器"""
-        f = ctk.CTkFrame(self.body, fg_color=C_CARD, corner_radius=12)
-        f.grid(row=row, column=0, sticky="ew", padx=16, pady=(8, 0))
-        f.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(f, text=title, font=self.font_h, text_color=C_PRIMARY).grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=16, pady=(10, 2))
-        return f
+    def _build_shell(self):
+        top = ctk.CTkFrame(self.root, fg_color=C_CARD, corner_radius=0)
+        top.grid(row=0, column=0, sticky="ew")
+        top.grid_columnconfigure(1, weight=1)
+        self.shield_icon.configure(size=(30, 30))
+        ctk.CTkLabel(top, text="", image=self.shield_icon, width=30, height=30).grid(
+            row=0, column=0, padx=(24, 10), pady=14)
+        ctk.CTkLabel(top, text="aTrust  登录助手", font=self.font_h,
+                     text_color=C_TEXT).grid(row=0, column=1, sticky="w")
+        self.status_badge = ctk.CTkLabel(
+            top, text="●  未运行", width=90, height=28, corner_radius=14,
+            font=self.font_small, fg_color=C_GRAY_BTN, text_color=C_SUB)
+        self.status_badge.grid(row=0, column=2, padx=12)
+        ctk.CTkButton(top, text="帮助", width=48, height=30, font=self.font_small,
+                     fg_color="transparent", text_color=C_SUB,
+                     hover_color=C_GRAY_BTN, command=self.show_about).grid(
+            row=0, column=3, padx=(0, 20))
+        navigation = ctk.CTkFrame(self.root, fg_color=C_CARD, corner_radius=0)
+        navigation.grid(row=1, column=0, sticky="ew")
+        self.nav_buttons = {}
+        for column, (key, text) in enumerate((("connection", "自动登录"),
+                                             ("settings", "设置"),
+                                             ("activity", "运行记录"))):
+            button = ctk.CTkButton(
+                navigation, text=text, image=self.icons[key], width=120,
+                height=36, corner_radius=8, font=self.font_body,
+                fg_color="transparent", hover_color=C_GRAY_BTN_HOVER, text_color=C_SUB,
+                command=lambda page=key: self._show_page(page))
+            button.grid(row=0, column=column, padx=(24 if column == 0 else 4, 0), pady=(0, 12))
+            self.nav_buttons[key] = button
+        self.workspace = ctk.CTkFrame(self.root, fg_color=C_BG, corner_radius=0)
+        self.workspace.grid(row=2, column=0, sticky="nsew", padx=24, pady=(0, 18))
+        self.workspace.grid_columnconfigure(0, weight=1)
+        self.workspace.grid_rowconfigure(1, weight=1)
+        self.pages = {}
+        for key in self.nav_buttons:
+            if key == "activity":
+                # The log owns its scrollbar and expands with the window.
+                page = ctk.CTkFrame(self.workspace, fg_color=C_BG, corner_radius=0)
+                page.grid_rowconfigure(1, weight=1)
+            else:
+                page = ctk.CTkScrollableFrame(
+                    self.workspace, fg_color=C_BG, corner_radius=0,
+                    scrollbar_button_color="#CED8DF", scrollbar_button_hover_color="#B3C2CB")
+            page.grid_columnconfigure(0, weight=1)
+            self.pages[key] = page
+        self.pages["settings"].grid_columnconfigure((0, 1), weight=1, uniform="settings")
+        self.body = self.pages["connection"]
 
     def _build_header(self):
-        head = ctk.CTkFrame(self.root, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 10))
+        head = ctk.CTkFrame(self.workspace, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", pady=(20, 16))
         head.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(head, text="aTrust 自动登录助手", font=self.font_title,
-                     text_color=C_TEXT).grid(row=0, column=0, sticky="w")
-        self.status_badge = ctk.CTkLabel(
-            head, text="未运行", font=self.font_small, width=90, height=28,
-            fg_color=C_GRAY_BTN_HOVER, text_color=C_SUB, corner_radius=14)
-        self.status_badge.grid(row=0, column=1, sticky="e", padx=(12, 0))
-        self.var_status = tk.StringVar(value="填写账号和密码，保存后启动监听。")
-        ctk.CTkLabel(head, textvariable=self.var_status, font=self.font_small,
-                     text_color=C_SUB, wraplength=560, justify="left").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.page_title = ctk.CTkLabel(head, text="", font=self.font_title, text_color=C_TEXT)
+        self.page_title.grid(row=0, column=0, sticky="w")
+        self.page_subtitle = ctk.CTkLabel(head, text="", font=self.font_small,
+                                         text_color=C_SUB, anchor="w")
+        self.page_subtitle.grid(row=1, column=0, sticky="w", pady=(4, 0))
+
+    def _show_page(self, key):
+        self._hide_log_menu()
+        titles = {"connection": ("自动登录", "配置一次，在需要时自动登录。"),
+                  "settings": ("设置", "调整启动方式与客户端，通常无需修改高级选项。"),
+                  "activity": ("运行记录", "查看后台动态，遇到问题时运行检查。")}
+        self._current_page = key
+        for page_key, page in self.pages.items():
+            if page_key == key:
+                page.grid(row=1, column=0, sticky="nsew")
+            else:
+                # 清除 CTk 记录的布局，防止 DPI 变化时重新显示隐藏页面。
+                page.grid_forget()
+            self.nav_buttons[page_key].configure(
+                fg_color=C_PRIMARY_SOFT if page_key == key else "transparent",
+                text_color=C_PRIMARY if page_key == key else C_SUB,
+                image=self.icons_active[page_key] if page_key == key else self.icons[page_key])
+        self.page_title.configure(text=titles[key][0])
+        self.page_subtitle.configure(text=titles[key][1])
+
+    def _card(self, page, row, title):
+        frame = ctk.CTkFrame(self.pages[page], fg_color=C_CARD, corner_radius=14,
+                              border_width=1, border_color=C_BORDER)
+        frame.grid(row=row, column=0, sticky="ew", padx=(0, 4), pady=(0, 12))
+        frame.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(frame, text=title, font=self.font_h, text_color=C_TEXT).grid(
+            row=0, column=0, sticky="w", padx=20, pady=(16, 10))
+        return frame
+
+    def _build_connection_card(self):
+        card = ctk.CTkFrame(self.body, fg_color="#E8F4EF", border_width=1,
+                             border_color="#D6E9E0", corner_radius=14)
+        self.connection_card = card
+        card.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 12))
+        card.grid_columnconfigure(0, weight=1)
+        self.hero_title = ctk.CTkLabel(card, text="准备好后，开启自动登录", font=self.font_hero,
+                                       text_color=C_TEXT, anchor="w")
+        self.hero_title.grid(row=0, column=0, sticky="w", padx=20, pady=(22, 6))
+        self.var_status = tk.StringVar(value="填写下方账号，启动后会在后台守候登录窗口。")
+        ctk.CTkLabel(card, textvariable=self.var_status, font=self.font_small,
+                     wraplength=400, justify="left", anchor="w", text_color=C_SUB).grid(
+            row=1, column=0, sticky="w", padx=20, pady=(0, 22))
+        ctk.CTkLabel(self.body, text="关闭此窗口后，后台会继续运行。短信等二次认证需手动完成。",
+                     font=self.font_small, text_color=C_HINT).grid(
+            row=2, column=0, sticky="w", padx=4, pady=(2, 10))
 
     def _build_cred_card(self):
-        f = self._card(0, "账号配置")
-
-        ctk.CTkLabel(f, text="账号", font=self.font_body, text_color=C_TEXT).grid(
-            row=1, column=0, sticky="e", padx=(16, 10), pady=4)
+        card = self._card("connection", 1, "登录账号")
+        form = ctk.CTkFrame(card, fg_color="transparent")
+        form.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 18))
+        form.grid_columnconfigure((0, 1), weight=1, uniform="credentials")
+        ctk.CTkLabel(form, text="账号", font=self.font_body, text_color=C_SUB).grid(
+            row=0, column=0, sticky="w", pady=(0, 6))
         self.var_user = tk.StringVar(value=self.cfg.get("username", ""))
         self.entry_user = ctk.CTkEntry(
-            f, textvariable=self.var_user, height=36, font=self.font_body)
-        self.entry_user.grid(row=1, column=1, columnspan=2, sticky="ew",
-                             padx=(0, 16), pady=(6, 4))
-
-        ctk.CTkLabel(f, text="密码", font=self.font_body, text_color=C_TEXT).grid(
-            row=2, column=0, sticky="e", padx=(16, 10), pady=4)
+            form, textvariable=self.var_user, height=40, corner_radius=8,
+            font=self.font_body, fg_color="#F8FAFB", border_color=C_BORDER, border_width=1)
+        self.entry_user.grid(row=1, column=0, sticky="ew", padx=(0, 16))
+        ctk.CTkLabel(form, text="密码", font=self.font_body, text_color=C_SUB).grid(
+            row=0, column=1, sticky="w", pady=(0, 6))
         self._password_unavailable = False
         try:
             password = decode_password(self.cfg)
@@ -446,193 +674,344 @@ class App:
             self._password_unavailable = True
             messagebox.showwarning("请重新设置密码", str(exc))
         self.var_pass = tk.StringVar(value=password)
-        self.entry_pass = ctk.CTkEntry(f, textvariable=self.var_pass, width=260,
-                                       height=36, font=self.font_body, show="•")
-        self.entry_pass.grid(row=2, column=1, sticky="ew", pady=4)
+        password_row = ctk.CTkFrame(form, fg_color="transparent")
+        password_row.grid(row=1, column=1, sticky="ew")
+        password_row.grid_columnconfigure(0, weight=1)
+        self.entry_pass = ctk.CTkEntry(
+            password_row, textvariable=self.var_pass, height=40, corner_radius=8,
+            font=self.font_body, show="•", fg_color="#F8FAFB", border_color=C_BORDER, border_width=1)
+        self.entry_pass.grid(row=0, column=0, sticky="ew")
         self.btn_pass_toggle = ctk.CTkButton(
-            f, text="显示", width=64, height=36, font=self.font_small,
-            fg_color=C_GRAY_BTN, text_color=C_TEXT,
-            hover_color=C_GRAY_BTN_HOVER, command=self._toggle_pass)
-        self.btn_pass_toggle.grid(row=2, column=2, sticky="w", padx=(8, 16))
-
-        ctk.CTkLabel(f, text="密码加密保存在本机，仅当前 Windows 账号可读取。",
-                     font=self.font_small, text_color=C_SUB, wraplength=440,
-                     justify="left").grid(
-            row=3, column=1, columnspan=2, sticky="w", padx=(0, 16), pady=(2, 14))
+            password_row, text="显示", width=54, height=40, font=self.font_small,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_BTN_HOVER, text_color=C_SUB,
+            corner_radius=8, command=self._toggle_pass)
+        self.btn_pass_toggle.grid(row=0, column=1, padx=(6, 0))
+        ctk.CTkLabel(form, text="密码经 Windows 加密，仅当前系统账号可读取。",
+                     font=self.font_small, text_color=C_HINT, wraplength=430,
+                     justify="left").grid(row=2, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
     def _build_run_card(self):
-        f = self._card(1, "运行设置与工具")
-
-        # 两个开关放同一 pack 行，避免 grid 列冲突互相叠盖
-        sw = ctk.CTkFrame(f, fg_color="transparent")
-        sw.grid(row=1, column=0, columnspan=3, sticky="w", padx=16, pady=(2, 0))
+        card = self._card("settings", 0, "自动登录")
+        card.grid(padx=(0, 10))
         self.var_enabled = tk.BooleanVar(value=bool(self.cfg.get("enabled", True)))
-        ctk.CTkSwitch(sw, text="启用自动登录", variable=self.var_enabled,
-                      onvalue=True, offvalue=False, font=self.font_body,
-                      text_color=C_TEXT, progress_color=C_PRIMARY).pack(side="left")
         self.var_autostart = tk.BooleanVar(value=autostart_enabled())
-        ctk.CTkSwitch(sw, text="开机启动监听", variable=self.var_autostart,
-                      onvalue=True, offvalue=False, font=self.font_body,
-                      text_color=C_TEXT, progress_color=C_PRIMARY,
-                      command=self.toggle_autostart).pack(side="left", padx=(28, 0))
-
-        # 开机延迟监听：以开机时刻为基准，开机满 N 秒后监听器才开始工作
-        row = ctk.CTkFrame(f, fg_color="transparent")
-        row.grid(row=2, column=0, columnspan=3, sticky="w", padx=16, pady=(6, 0))
-        ctk.CTkLabel(row, text="开机满", font=self.font_body, text_color=C_TEXT).pack(side="left")
+        for row, (title, description, variable, command) in enumerate((
+                ("启用自动登录", "识别到登录页时填入账号与密码。", self.var_enabled, None),
+                ("开机启动监听", "登录 Windows 后自动在后台运行。", self.var_autostart, self.toggle_autostart)), 1):
+            item = ctk.CTkFrame(card, fg_color="transparent")
+            item.grid(row=row, column=0, sticky="ew", padx=18, pady=(2, 10))
+            item.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(item, text=title, height=22, font=self.font_body, text_color=C_TEXT).grid(
+                row=0, column=0, sticky="w")
+            ctk.CTkLabel(item, text=description, height=20, font=self.font_small, text_color=C_HINT,
+                         wraplength=200, justify="left").grid(
+                row=1, column=0, sticky="w", pady=(2, 0))
+            ctk.CTkSwitch(item, text="", width=44, variable=variable, onvalue=True, offvalue=False,
+                           progress_color=C_PRIMARY, command=command).grid(
+                row=0, column=1, rowspan=2, padx=(12, 0))
+        delay = ctk.CTkFrame(card, fg_color="#F8FAFB", corner_radius=9)
+        delay.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 12))
+        delay.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(delay, text="开机延迟", height=22, font=self.font_body, text_color=C_TEXT).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(10, 0))
+        ctk.CTkLabel(delay, text="只影响开机启动", height=20, font=self.font_small,
+                     text_color=C_HINT).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 10))
         self.var_delay = tk.StringVar(value=_fmt_seconds(self.cfg.get("startup_delay", 0)))
-        ctk.CTkEntry(row, textvariable=self.var_delay, width=64, height=28,
-                     font=self.font_body, justify="center").pack(side="left", padx=6)
-        ctk.CTkLabel(row, text="秒后开始监听（仅开机自启生效）", font=self.font_body,
-                     text_color=C_TEXT).pack(side="left")
-        ctk.CTkLabel(f, text="建议 60~90 秒：开机后系统/驱动需要时间就绪；0 = 不等待",
-                     font=self.font_small, text_color=C_HINT).grid(
-            row=3, column=0, columnspan=3, sticky="w", padx=16, pady=(2, 0))
-
-        btns = ctk.CTkFrame(f, fg_color="transparent")
-        btns.grid(row=4, column=0, columnspan=3, sticky="ew", padx=16, pady=(12, 0))
-        for column in range(3):
-            btns.grid_columnconfigure(column, weight=1, uniform="tools")
-        self.btn_test = ctk.CTkButton(
-            btns, text="检测登录页", width=100, height=32, font=self.font_body,
-            fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-            command=self.test_page)
-        self.btn_test.grid(row=0, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
-        self.btn_doctor = ctk.CTkButton(
-            btns, text="环境自检", width=92, height=32, font=self.font_body,
-            fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-            command=self.run_doctor)
-        self.btn_doctor.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(0, 8))
-        self.btn_calibrate = ctk.CTkButton(
-            btns, text="坐标校准", width=92, height=32, font=self.font_body,
-            fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-            command=self.run_calibrate)
-        self.btn_calibrate.grid(row=0, column=2, sticky="ew", pady=(0, 8))
-        ctk.CTkButton(btns, text="坐标探针", width=92, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.open_probe).grid(row=1, column=0, sticky="ew", padx=(0, 8))
-        ctk.CTkButton(btns, text="打开日志文件", width=92, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.open_log).grid(row=1, column=1, sticky="ew", padx=(0, 8))
-        ctk.CTkButton(btns, text="打开程序目录", width=110, height=32, font=self.font_body,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT, hover_color=C_GRAY_BTN_HOVER,
-                      command=self.open_dir).grid(row=1, column=2, sticky="ew")
-
-        ctk.CTkLabel(f, text="关闭窗口后监听继续运行，需要停止时点击「停止监听」。",
-                     font=self.font_small, text_color=C_HINT, wraplength=480,
-                     justify="left").grid(
-            row=6, column=0, columnspan=3, sticky="w", padx=16, pady=(8, 12))
-
-        # 启动时检测：是否已有后台（无窗口）监听在运行
-        self.root.after(400, self._check_external_monitor)
-
-    def _check_external_monitor(self):
-        """后台监听检测：双击 atrust_autologin.exe 或其它目录副本启动的
-        实例都没有窗口，这里通过 pid 文件 + 全机按名查找识别并提示。"""
-        pid, path = find_any_listener()
-        if pid and not (self.proc and self.proc.poll() is None):
-            src = self._foreign_source(path)
-            self._set_listener_status(True, "后台监听运行中（PID %d）%s" % (pid, src))
-            self.info("检测到已在后台运行的监听（pid %d）%s。" % (pid, src))
-            self.info("提示：监听全机只能有一个实例；如需重启请先点「停止监听」。")
-
-    def _foreign_source(self, path):
-        """来自其它目录的实例，在消息里标出来源，便于发现两份程序并存"""
-        if path and os.path.dirname(path).lower() != SCRIPT_DIR.lower():
-            return "（来自 %s）" % os.path.dirname(path)
-        return ""
+        ctk.CTkEntry(delay, textvariable=self.var_delay, width=66, height=34,
+                     font=self.font_body, justify="center", border_color=C_BORDER,
+                     border_width=1).grid(row=0, column=1, rowspan=2, padx=(10, 6))
+        ctk.CTkLabel(delay, text="秒", font=self.font_small, text_color=C_SUB).grid(
+            row=0, column=2, rowspan=2, padx=(0, 14))
+        pause = ctk.CTkFrame(card, fg_color="transparent")
+        pause.grid(row=4, column=0, sticky="ew", padx=18, pady=(0, 16))
+        ctk.CTkLabel(pause, text="临时暂停", font=self.font_small, text_color=C_SUB).pack(
+            side="left", padx=(0, 8))
+        self.pause_buttons = []
+        for minutes in (10, 30):
+            button = ctk.CTkButton(
+                pause, text="%d 分钟" % minutes, width=74, height=30,
+                font=self.font_small, fg_color=C_GRAY_BTN, hover_color=C_GRAY_BTN_HOVER,
+                text_color=C_TEXT, command=lambda value=minutes: self.pause_auto_login(value * 60))
+            button.pack(side="left", padx=(0, 8))
+            self.pause_buttons.append(button)
 
     def _build_coord_card(self):
-        card = self._card(2, "点击坐标")
+        card = self._card("settings", 1, "高级 · 窗口定位")
+        card.grid(columnspan=2)
         self.btn_coords = ctk.CTkButton(
-            card, text="展开设置", width=90, height=28, font=self.font_small,
+            card, text="展开设置", width=90, height=30, font=self.font_small,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_BTN_HOVER,
-            text_color=C_TEXT, command=self._toggle_coords)
-        self.btn_coords.grid(row=0, column=2, sticky="e", padx=16, pady=10)
+            text_color=C_SUB, command=self._toggle_coords)
+        self.btn_coords.grid(row=0, column=1, padx=22, pady=(14, 8))
         self.coord_frame = ctk.CTkFrame(card, fg_color="transparent")
-        f = self.coord_frame
-        f.grid_columnconfigure(1, weight=1)
-        f.grid_columnconfigure(3, weight=1)
-
+        self.coord_frame.grid_columnconfigure(1, weight=1)
         self.coord_vars = {}
-        labels = [("username", "账号框"), ("password", "密码框"),
-                  ("checkbox", "勾选框"), ("login_button", "登录按钮")]
-        for i, (key, name) in enumerate(labels):
-            r, col = 1 + i // 2, (i % 2) * 2
-            ctk.CTkLabel(f, text=name, font=self.font_body, text_color=C_TEXT).grid(
-                row=r, column=col, sticky="e", padx=(16, 8), pady=3)
-            v = tk.StringVar(value=", ".join(
-                str(x) for x in self.cfg["coords"].get(key, [0, 0])))
-            ctk.CTkEntry(f, textvariable=v, width=96, height=28, font=self.font_mono,
-                         justify="center").grid(row=r, column=col + 1, sticky="w", pady=3)
-            self.coord_vars[key] = v
-
-        ctk.CTkLabel(f, text="基准尺寸", font=self.font_body, text_color=C_TEXT).grid(
-            row=3, column=0, sticky="e", padx=(16, 8), pady=(3, 12))
-        self.var_design = tk.StringVar(value=", ".join(
-            str(x) for x in self.cfg["coords"].get("design_size", [1382, 854])))
-        ctk.CTkEntry(f, textvariable=self.var_design, width=96, height=28,
-                     font=self.font_mono, justify="center").grid(
-            row=3, column=1, sticky="w", pady=(3, 12))
-        ctk.CTkLabel(f, text="（当前登录窗客户区宽高，「检测登录页」可看到）",
-                     font=self.font_small, text_color=C_HINT).grid(
-            row=4, column=0, columnspan=4, sticky="w", padx=16, pady=(0, 12))
-        # 记录坐标输入框的初始值：save() 时只有用户真正改过的字段才写回，
-        # 防止界面内存里的旧坐标覆盖 --calibrate 刚写进配置文件的新坐标
-        #（09-09 用户实测：校准完点「启动监听」，校准结果被旧输入框覆盖）。
+        for row, (key, label) in enumerate((("username", "账号输入框"), ("password", "密码输入框"),
+                                             ("checkbox", "协议勾选框"), ("login_button", "登录按钮"))):
+            ctk.CTkLabel(self.coord_frame, text=label, font=self.font_body, text_color=C_SUB).grid(
+                row=row, column=0, sticky="w", pady=5)
+            variable = tk.StringVar(value=", ".join(str(x) for x in self.cfg["coords"][key]))
+            ctk.CTkEntry(self.coord_frame, textvariable=variable, width=140, height=34,
+                         font=self.font_mono, border_width=1, border_color=C_BORDER).grid(
+                row=row, column=1, sticky="e", pady=5, padx=(16, 0))
+            self.coord_vars[key] = variable
+        ctk.CTkLabel(self.coord_frame, text="基准尺寸", font=self.font_body, text_color=C_SUB).grid(
+            row=4, column=0, sticky="w", pady=5)
+        self.var_design = tk.StringVar(value=", ".join(str(x) for x in self.cfg["coords"]["design_size"]))
+        ctk.CTkEntry(self.coord_frame, textvariable=self.var_design, width=140, height=34,
+                     font=self.font_mono, border_width=1, border_color=C_BORDER).grid(
+            row=4, column=1, sticky="e", pady=5, padx=(16, 0))
+        self.btn_calibrate = ctk.CTkButton(
+            self.coord_frame, text="自动校准", width=110, height=32,
+            font=self.font_small, fg_color=C_GRAY_BTN, text_color=C_TEXT,
+            hover_color=C_GRAY_BTN_HOVER, command=self.run_calibrate)
+        self.btn_calibrate.grid(row=5, column=0, sticky="w", pady=(10, 0))
+        ctk.CTkButton(self.coord_frame, text="手动取点…", width=110, height=32,
+                     font=self.font_small, fg_color=C_GRAY_BTN, text_color=C_TEXT,
+                     hover_color=C_GRAY_BTN_HOVER, command=self.open_probe).grid(
+            row=5, column=1, sticky="e", pady=(10, 0))
         self._refresh_coord_snapshot()
 
+    def _build_trust_card(self):
+        card = self._card("settings", 0, "aTrust 客户端")
+        card.grid(row=0, column=1, sticky="nsew", padx=(2, 4))
+        self.var_trusted_path = tk.StringVar(
+            value=self.cfg.get("trusted_executable_path", ""))
+        self.var_trust_status = tk.StringVar(value=(
+            "已绑定完整程序路径" if self.var_trusted_path.get() else
+            "尚未绑定；默认仅接受内置客户端文件名"))
+        ctk.CTkLabel(card, textvariable=self.var_trusted_path, font=self.font_small,
+                     text_color=C_SUB, wraplength=240, justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=22, pady=(0, 6))
+        ctk.CTkLabel(card, textvariable=self.var_trust_status, font=self.font_small,
+                     text_color=C_HINT, wraplength=240, justify="left").grid(
+            row=2, column=0, sticky="w", padx=22, pady=(0, 14))
+        self.btn_trust_client = ctk.CTkButton(
+            card, text="检测并绑定客户端", width=160, height=34,
+            font=self.font_small, fg_color=C_GRAY_BTN, hover_color=C_GRAY_BTN_HOVER,
+            text_color=C_TEXT, command=self.detect_trusted_client)
+        self.btn_trust_client.grid(row=3, column=0, sticky="w", padx=22, pady=(0, 18))
+
     def _refresh_coord_snapshot(self):
-        self._coord_snapshot = {k: v.get().strip() for k, v in self.coord_vars.items()}
+        self._coord_snapshot = {key: variable.get().strip() for key, variable in self.coord_vars.items()}
         self._coord_snapshot["design_size"] = self.var_design.get().strip()
 
+    def _build_tools_card(self):
+        self.log_toolbar = ctk.CTkFrame(self.pages["activity"], fg_color="transparent")
+        tools = self.log_toolbar
+        tools.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        tools.grid_columnconfigure(2, weight=1)
+        self.btn_test = ctk.CTkButton(
+            tools, text="检测登录页", width=108, height=34, font=self.font_small,
+            corner_radius=8, fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
+            command=self.test_page)
+        self.btn_test.grid(row=0, column=0, padx=(0, 8))
+        self.btn_doctor = ctk.CTkButton(
+            tools, text="环境检查", width=100, height=34, font=self.font_small,
+            fg_color=C_CARD, border_width=1, border_color=C_BORDER, text_color=C_TEXT,
+            hover_color=C_GRAY_BTN_HOVER, command=self.run_doctor)
+        self.btn_doctor.grid(row=0, column=1)
+        self.btn_export = ctk.CTkButton(
+            tools, text="导出诊断", width=96, height=34, font=self.font_small,
+            fg_color="transparent", text_color=C_SUB, hover_color=C_GRAY_BTN_HOVER,
+            command=self.export_diagnostic_report)
+        self.btn_export.grid(row=0, column=3, padx=(8, 4))
+        self.btn_more = ctk.CTkButton(
+            tools, text="更多  ···", width=80, height=34, font=self.font_small,
+            fg_color=C_CARD, border_width=1, border_color=C_BORDER, text_color=C_SUB,
+            hover_color=C_GRAY_BTN_HOVER, command=self._open_log_menu)
+        self.btn_more.grid(row=0, column=4)
+        self._build_log_menu()
+
+    def _build_log_menu(self):
+        # Keep the popover in the same window: no native menu or focus grab.
+        self.log_menu = ctk.CTkFrame(
+            self.root, width=244, corner_radius=12, fg_color=C_CARD,
+            border_width=1, border_color="#D6E0E5")
+        self.log_menu.grid_columnconfigure(0, weight=1)
+        self.log_menu_buttons = []
+        self.tool_icons = {}
+        entries = (("file", "打开完整日志", "日志与文件", self.open_log),
+                   ("folder", "打开程序目录", None, self.open_dir),
+                   ("clear", "清空当前显示", "separator", self._clear_log))
+        row = 0
+        for name, label, group, command in entries:
+            if group == "separator":
+                ctk.CTkFrame(self.log_menu, height=1, fg_color=C_BORDER).grid(
+                    row=row, column=0, sticky="ew", padx=16, pady=(7, 6))
+                row += 1
+            elif group:
+                ctk.CTkLabel(self.log_menu, text=group, height=20, anchor="w",
+                             font=self.font_small, text_color=C_HINT).grid(
+                    row=row, column=0, sticky="ew", padx=20, pady=(12, 4))
+                row += 1
+            color = C_DANGER if name == "clear" else C_SUB
+            self.tool_icons[name] = _line_icon(name, color, 18)
+            button = ctk.CTkButton(
+                self.log_menu, text=label, image=self.tool_icons[name], anchor="w",
+                width=224, height=38, corner_radius=7, border_spacing=12,
+                font=self.font_body, fg_color="transparent",
+                hover_color="#FCEFED" if name == "clear" else C_PRIMARY_SOFT,
+                text_color=C_DANGER if name == "clear" else C_TEXT,
+                command=lambda action=command: self._invoke_log_menu(action))
+            button.grid(row=row, column=0, sticky="ew", padx=8,
+                        pady=(0, 9 if name == "clear" else 2))
+            button.bind("<Down>", lambda event, b=button: self._move_log_menu_focus(b, 1))
+            button.bind("<Up>", lambda event, b=button: self._move_log_menu_focus(b, -1))
+            button.bind("<Tab>", lambda event, b=button: self._move_log_menu_focus(b, 1))
+            button.bind("<Shift-Tab>", lambda event, b=button: self._move_log_menu_focus(b, -1))
+            button.bind("<Return>", lambda event, b=button: b.invoke())
+            button.bind("<space>", lambda event, b=button: b.invoke())
+            button.bind("<FocusIn>", lambda event, b=button: b.configure(fg_color=C_GRAY_BTN))
+            button.bind("<FocusOut>", lambda event, b=button: b.configure(fg_color="transparent"))
+            self.log_menu_buttons.append(button)
+            row += 1
+        self.root.bind("<ButtonPress-1>", self._log_menu_outside_click, add="+")
+        self.root.bind("<Escape>", self._dismiss_log_menu, add="+")
+        self.root.bind("<Configure>", self._log_menu_root_changed, add="+")
+        self.root.bind("<Unmap>", self._log_menu_root_changed, add="+")
+        self.root.bind("<FocusOut>", self._log_menu_focus_out, add="+")
+
+    def _open_log_menu(self):
+        if self.log_menu.winfo_manager():
+            self._hide_log_menu()
+            return
+        self.root.update_idletasks()
+        scale = ctk.ScalingTracker.get_widget_scaling(self.log_menu)
+        gap = round(8 * scale)
+        width, height = self.log_menu.winfo_reqwidth(), self.log_menu.winfo_reqheight()
+        right = self.btn_more.winfo_rootx() + self.btn_more.winfo_width() - self.root.winfo_rootx()
+        y = self.btn_more.winfo_rooty() + self.btn_more.winfo_height() - self.root.winfo_rooty() + gap
+        x = max(gap, min(right - width, self.root.winfo_width() - width - gap))
+        y = max(gap, min(y, self.root.winfo_height() - height - gap))
+        # place() uses logical pixels in CTk, whereas Tk geometry is physical.
+        self.log_menu.place(x=x / scale, y=y / scale)
+        self._log_menu_anchor = (self.root.winfo_rootx(), self.root.winfo_rooty(),
+                                 self.root.winfo_width(), self.root.winfo_height())
+        self.log_menu.lift()
+        self.btn_more.configure(fg_color=C_PRIMARY_SOFT, text_color=C_PRIMARY)
+        self._move_log_menu_focus(None, 1)
+
+    def _hide_log_menu(self):
+        menu = getattr(self, "log_menu", None)
+        if menu is not None and menu.winfo_manager():
+            menu.place_forget()
+            self.btn_more.configure(fg_color=C_CARD, text_color=C_SUB)
+
+    def _dismiss_log_menu(self, _event=None):
+        if self.log_menu.winfo_manager():
+            self._hide_log_menu()
+            self.btn_more.focus_set()
+            return "break"
+
+    def _invoke_log_menu(self, command):
+        self._hide_log_menu()
+        command()
+
+    def _move_log_menu_focus(self, current, step):
+        available = [button for button in self.log_menu_buttons if button.cget("state") != "disabled"]
+        index = available.index(current) + step if current in available else 0
+        available[index % len(available)].focus_set()
+        return "break"
+
+    def _log_menu_outside_click(self, event):
+        if not self.log_menu.winfo_manager():
+            return
+        widget = event.widget
+        while widget is not None:
+            if widget in (self.log_menu, self.btn_more):
+                return
+            widget = getattr(widget, "master", None)
+        self._hide_log_menu()
+
+    def _log_menu_root_changed(self, event):
+        if event.widget is self.root:
+            current = (self.root.winfo_rootx(), self.root.winfo_rooty(),
+                       self.root.winfo_width(), self.root.winfo_height())
+            if event.type == tk.EventType.Unmap or current != getattr(self, "_log_menu_anchor", None):
+                self._hide_log_menu()
+
+    def _log_menu_focus_out(self, _event):
+        def check_focus():
+            if self.root.focus_get() is None:
+                self._hide_log_menu()
+        self.root.after_idle(check_focus)
+
     def _build_log_card(self):
-        f = self._card(3, "运行日志")
-        f.grid_configure(pady=(8, 16))
-        ctk.CTkButton(f, text="清空显示", width=90, height=28, font=self.font_small,
-                      fg_color=C_GRAY_BTN, text_color=C_TEXT,
-                      hover_color=C_GRAY_BTN_HOVER, command=self._clear_log).grid(
-            row=0, column=2, sticky="e", padx=16, pady=10)
-        self.log = ctk.CTkTextbox(f, font=self.font_mono, wrap="word", height=170,
-                                  fg_color="#F8FAFC", text_color=C_TEXT,
-                                  border_width=1, border_color="#E2E8F0",
-                                  corner_radius=8)
-        self.log.grid(row=1, column=0, columnspan=3, sticky="ew", padx=16, pady=(4, 12))
+        card = self._card("activity", 1, "后台日志")
+        self.log_card = card
+        card.grid(sticky="nsew", padx=0, pady=0)
+        card.grid_rowconfigure(1, weight=1)
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.grid(row=0, column=1, padx=22, pady=(14, 8))
+        self.btn_copy_log = ctk.CTkButton(actions, text="复制日志", width=82, height=30,
+                      font=self.font_small, fg_color=C_GRAY_BTN, text_color=C_SUB,
+                      hover_color=C_GRAY_BTN_HOVER, command=self._copy_log)
+        self.btn_copy_log.pack(side="left", padx=(0, 6))
+        self.log = ctk.CTkTextbox(
+            card, height=120, font=self.font_log, wrap="word", corner_radius=0,
+            fg_color=C_CARD, text_color="#334752", border_width=0,
+            scrollbar_button_color="#CED8DF")
+        self.log.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=16, pady=(2, 8))
         self.log.configure(state="disabled")
+        ctk.CTkLabel(card, text="最近 1000 行 · 完整日志可从「更多」打开",
+                     font=self.font_small, text_color=C_HINT).grid(
+            row=2, column=0, columnspan=2, sticky="w", padx=22, pady=(0, 18))
+
+    def _copy_log(self):
+        text = self.log.get("1.0", "end-1c")
+        if not text.strip():
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.btn_copy_log.configure(text="已复制")
+        self.root.after(1500, lambda: self.btn_copy_log.configure(text="复制日志"))
+
+    def show_about(self):
+        messagebox.showinfo("关于 aTrust 登录助手",
+            "aTrust 登录助手  v%s\n\n"
+            "确认账号与密码后，点击「启动助手」。\n"
+            "关闭配置窗口，后台监听会继续运行。\n"
+            "修改后点击「保存更改」，或按 Ctrl+S。\n"
+            "暂停后台运行请点击首页的「停止助手」。\n\n"
+            "密码由当前 Windows 用户加密保存。\n"
+            "短信等二次认证仍需手动完成。\n\n"
+            "安装位置：%s" % (APP_VERSION, SCRIPT_DIR), parent=self.root)
 
     def _build_actions(self):
-        footer = ctk.CTkFrame(self.root, fg_color=C_CARD, corner_radius=0)
-        footer.grid(row=2, column=0, sticky="ew")
+        footer = self.save_bar = ctk.CTkFrame(self.workspace, fg_color=C_PRIMARY_SOFT,
+                                            corner_radius=10)
         footer.grid_columnconfigure(0, weight=1)
-        self.var_save_status = tk.StringVar(value="配置已加载")
-        self.save_status = ctk.CTkLabel(
-            footer, textvariable=self.var_save_status, font=self.font_small, text_color=C_SUB)
-        self.save_status.grid(row=0, column=0, sticky="w", padx=24, pady=(10, 0))
-        actions = ctk.CTkFrame(footer, fg_color="transparent")
-        actions.grid(row=1, column=0, sticky="ew", padx=24, pady=(4, 14))
-        for column in range(3):
-            actions.grid_columnconfigure(column, weight=1, uniform="actions")
+        self.var_save_status = tk.StringVar(value="有未保存的更改")
+        self.save_status = ctk.CTkLabel(footer, textvariable=self.var_save_status,
+                                       font=self.font_small, text_color=C_HINT)
+        self.save_status.grid(row=0, column=0, sticky="w", padx=16, pady=10)
         self.btn_save = ctk.CTkButton(
-            actions, text="保存配置", height=38, font=self.font_body,
-            fg_color=C_PRIMARY_SOFT, text_color=C_PRIMARY,
-            hover_color="#DBEAFE", command=self.save)
-        self.btn_save.grid(row=0, column=0, sticky="ew", padx=(0, 10))
-        self.btn_start = ctk.CTkButton(
-            actions, text="启动监听", height=38, font=self.font_body,
-            fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER, command=self.start)
-        self.btn_start.grid(row=0, column=1, sticky="ew", padx=(0, 10))
+            footer, text="保存更改", width=104, height=34, corner_radius=8, font=self.font_body,
+            fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER, command=self.save)
+        self.btn_save.grid(row=0, column=1, padx=(10, 12), pady=10)
         self.btn_stop = ctk.CTkButton(
-            actions, text="停止监听", height=38, font=self.font_body,
-            fg_color=C_GRAY_BTN, hover_color=C_DANGER_HOVER,
+            self.connection_card, text="停止助手", width=130, height=40,
+            corner_radius=8, font=self.font_body,
+            fg_color=C_CARD, text_color=C_DANGER, hover_color="#FCE9E8",
+            border_width=1, border_color="#EACDCA",
             command=self.stop, state="disabled")
-        self.btn_stop.grid(row=0, column=2, sticky="ew")
+        self.btn_cancel_diag = ctk.CTkButton(
+            self.log_toolbar, text="取消任务", width=100, height=34, corner_radius=8,
+            font=self.font_body, fg_color=C_GRAY_BTN, text_color=C_DANGER,
+            hover_color="#FCE9E8", command=self.cancel_diag)
+        self.btn_start = ctk.CTkButton(
+            self.connection_card, text="启动助手", width=130, height=40,
+            corner_radius=8, font=self.font_body,
+            fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER, command=self.start)
+        self.btn_start.grid(row=0, column=1, rowspan=2, padx=(16, 20), pady=20)
 
     def _toggle_coords(self):
         if self.coord_frame.winfo_manager():
-            self.coord_frame.grid_remove()
+            self.coord_frame.grid_forget()
             self.btn_coords.configure(text="展开设置")
         else:
-            self.coord_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+            self.coord_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=22, pady=(0, 18))
             self.btn_coords.configure(text="收起设置")
 
     def _form_values(self):
@@ -641,8 +1020,12 @@ class App:
     def _on_form_change(self, *_):
         self._dirty = self._form_values() != self._saved_form_values
         self.var_save_status.set("有未保存的修改" if self._dirty else "配置已加载")
-        self.save_status.configure(text_color=C_WARNING if self._dirty else C_SUB)
-        self.btn_save.configure(text="保存配置 *" if self._dirty else "保存配置")
+        self.save_status.configure(text_color=C_WARNING if self._dirty else C_HINT)
+        self.btn_save.configure(text="保存更改")
+        if self._dirty:
+            self.save_bar.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        else:
+            self.save_bar.grid_forget()
 
     def _save_shortcut(self, _event):
         self.save()
@@ -650,13 +1033,66 @@ class App:
 
     def _set_listener_status(self, running, detail=None, starting=False):
         self.btn_start.configure(state="disabled" if running else "normal")
-        self.btn_stop.configure(state="normal" if running else "disabled",
-                                fg_color=C_DANGER if running else C_GRAY_BTN)
+        self.btn_stop.configure(state="normal" if running else "disabled")
+        visible, hidden = (self.btn_stop, self.btn_start) if running else (self.btn_start, self.btn_stop)
+        hidden.grid_forget()
+        visible.grid(row=0, column=1, rowspan=2, padx=(16, 20), pady=20)
         self.status_badge.configure(
-            text="正在启动" if starting else ("监听中" if running else "未运行"),
-            text_color=C_PRIMARY if starting else (C_SUCCESS if running else C_SUB),
-            fg_color=C_PRIMARY_SOFT if starting else ("#DCFCE7" if running else C_GRAY_BTN_HOVER))
-        self.var_status.set(detail or ("关闭窗口后监听继续在后台运行。" if running else "监听已停止。"))
+            text="●  正在启动" if starting else ("●  监听中" if running else "●  未运行"),
+            text_color=C_PRIMARY if running else C_SUB,
+            fg_color=C_PRIMARY_SOFT if running else C_GRAY_BTN_HOVER)
+        self.hero_title.configure(text="正在启动…" if starting else ("后台正在运行" if running else "准备好后，开启自动登录"))
+        self.var_status.set(detail or ("登录页出现时自动处理，关闭本窗口后继续运行。" if running
+                                       else "监听已停止，需要时可随时重新启动。"))
+
+    def _check_external_monitor(self):
+        """后台监听检测：双击 atrust_autologin.exe 或其它目录副本启动的
+        实例都没有窗口，这里持续通过全机按名查找同步状态。"""
+        pid, path = find_any_listener()
+        pause_detail = None
+        if not self._dirty:
+            try:
+                live = load_config()
+                enabled = bool(live.get("enabled", True))
+                if enabled != bool(self.var_enabled.get()):
+                    self.var_enabled.set(enabled)
+                    saved = list(self._saved_form_values)
+                    saved[self._form_vars.index(self.var_enabled)] = enabled
+                    self._saved_form_values = tuple(saved)
+                    self._on_form_change()
+                deadline = float(live.get("auto_resume_at", 0) or 0)
+                if deadline > time.time() and not enabled:
+                    pause_detail = "自动登录暂停中，预计 %d 分钟后恢复。" % max(
+                        1, int((deadline-time.time()+59)//60))
+            except Exception:
+                pass
+        current = (pid, path) if pid else None
+        previous = self._external_listener
+        self._external_listener = current
+        own_running = bool(self.proc and self.proc.poll() is None)
+        if current and not own_running:
+            src = self._foreign_source(path)
+            self._set_listener_status(True, "后台监听运行中（PID %d）%s" % (pid, src))
+            if current != previous:
+                self.info("检测到已在后台运行的监听（pid %d）%s。" % (pid, src))
+                self.info("提示：监听全机只能有一个实例；如需重启请先点「停止监听」。")
+                if path and os.path.basename(path).lower() == "atrust_autologin.exe":
+                    self._follow_listener_log(path)
+        elif previous and not own_running:
+            self._set_listener_status(False, "后台监听已退出。")
+            self.info("检测到后台监听已退出。")
+        if pause_detail:
+            self.var_status.set(pause_detail + ("" if current or own_running else
+                                              "启动监听后才会执行到期恢复。"))
+        # Keep checking while the configuration window is open so external
+        # stops and restarts are reflected without reopening the GUI.
+        self.root.after(1500, self._check_external_monitor)
+
+    def _foreign_source(self, path):
+        """来自其它目录的实例，在消息里标出来源，便于发现两份程序并存"""
+        if path and os.path.dirname(path).lower() != SCRIPT_DIR.lower():
+            return "（来自 %s）" % os.path.dirname(path)
+        return ""
 
     # ---------------- 行为 ----------------
     def _toggle_pass(self):
@@ -679,6 +1115,9 @@ class App:
                 raise CredentialError("原密码无法解密，请先重新输入密码；原配置文件已保留")
             set_password(cfg, pw)
             cfg["enabled"] = bool(self.var_enabled.get())
+            if cfg["enabled"]:
+                cfg["auto_resume_at"] = 0
+            cfg["trusted_executable_path"] = self.var_trusted_path.get().strip()
             raw_sd = str(self.var_delay.get()).strip() or "0"
             sd = float(raw_sd)
             if not (0 <= sd <= 600):
@@ -710,6 +1149,32 @@ class App:
             messagebox.showerror("保存失败", str(e))
         return False
 
+    def pause_auto_login(self, seconds):
+        if seconds not in (600, 1800):
+            raise ValueError("临时暂停时长仅支持 10 或 30 分钟")
+        if self._dirty and not self.save(quiet=True):
+            return False
+        try:
+            cfg = load_config()
+            current_pause = float(cfg.get("auto_resume_at", 0) or 0) > time.time()
+            if not cfg.get("enabled", True) and not current_pause:
+                messagebox.showinfo("自动登录已停用", "请先启用自动登录，再设置临时暂停。",
+                                    parent=self.root)
+                return False
+            cfg["enabled"] = False
+            cfg["auto_resume_at"] = time.time() + seconds
+            self.cfg = write_config(CONFIG_PATH, cfg)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("临时暂停失败", "配置未保存，自动登录状态未更改（%s）。" %
+                                 type(exc).__name__, parent=self.root)
+            return False
+        self.var_enabled.set(False)
+        self._saved_form_values = self._form_values()
+        self._on_form_change()
+        self.var_status.set("自动登录已暂停 %d 分钟，到时会自动恢复。" % (seconds // 60))
+        self.info("自动登录已暂停 %d 分钟，将自动恢复。" % (seconds // 60))
+        return True
+
     def start(self):
         if self.proc and self.proc.poll() is None:
             self.info("监听已在运行中")
@@ -717,9 +1182,12 @@ class App:
         pid, path = find_any_listener()
         if pid:
             src = self._foreign_source(path)
+            self._external_listener = (pid, path)
             self._set_listener_status(True, "后台监听运行中（PID %d）%s" % (pid, src))
             self.info("后台监听已在运行（pid %d）%s，无需重复启动。" % (pid, src))
             self.info("监听全机只能有一个实例；要重启请先点「停止监听」。")
+            if path and os.path.basename(path).lower() == "atrust_autologin.exe":
+                self._follow_listener_log(path)
             return
         if not self.save(quiet=True):
             return
@@ -782,13 +1250,30 @@ class App:
     def stop(self):
         if self.proc and self.proc.poll() is None:
             proc_pid = self.proc.pid
-            self.proc.terminate()
+            try:
+                if FROZEN:
+                    # onefile 的 Popen PID 属于启动器，真正的监听器是同映像
+                    # 子进程；只 terminate() 启动器会留下仍在工作的监听器。
+                    stopped = stop_processes_in_directory(
+                        SCRIPT_DIR, ["atrust_autologin.exe"])
+                    if proc_pid not in stopped and self.proc.poll() is None:
+                        self.info("无法核验监听进程身份，未停止任何进程")
+                        return
+                else:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=5)
+                    stopped = [proc_pid]
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.info("停止失败：%s" % exc)
+                return
             self.proc = None
             try:
-                if os.path.exists(MONITOR_PID_FILE):
-                    os.remove(MONITOR_PID_FILE)   # 清理陈旧 pid 文件，避免误报"后台监听运行中"
-                remove_identity(MONITOR_PID_FILE, proc_pid)
-            except Exception:
+                with open(MONITOR_PID_FILE, encoding="utf-8") as stream:
+                    recorded_pid = int(stream.read().strip())
+                if recorded_pid in stopped:
+                    os.remove(MONITOR_PID_FILE)
+                    remove_identity(MONITOR_PID_FILE, recorded_pid)
+            except (OSError, ValueError):
                 pass
             self.info("已停止监听")
         else:
@@ -822,21 +1307,29 @@ class App:
     def _start_log_tail(self):
         """跟随 atrust.log 增量，把监听器输出显示到日志框（打包版模式）。
         监听器把输出写进日志文件而非管道，因此这里只做轻量的定时增量读取。"""
-        try:
-            self._log_pos = os.path.getsize(LOG_FILE) if os.path.exists(LOG_FILE) else 0
-        except Exception:
-            self._log_pos = 0
+        if self._log_tail_active:
+            return
+        self._log_tail_active = True
+        self._log_pos = getattr(self, "_log_pos", 0)
         self._tail_log()
+
+    def _follow_listener_log(self, image_path):
+        path = os.path.join(os.path.dirname(image_path), "atrust.log")
+        if path != getattr(self, "_log_tail_file", LOG_FILE):
+            self._log_pos = 0
+        self._log_tail_file = path
+        self._start_log_tail()
 
     def _tail_log(self):
         try:
             alive = bool(self.proc and self.proc.poll() is None) or bool(external_monitor_pid())
-            if os.path.exists(LOG_FILE):
-                size = os.path.getsize(LOG_FILE)
+            path = getattr(self, "_log_tail_file", LOG_FILE)
+            if os.path.exists(path):
+                size = os.path.getsize(path)
                 if size < self._log_pos:        # 日志被轮转/清空，从头读
                     self._log_pos = 0
                 if size > self._log_pos:
-                    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
                         f.seek(self._log_pos)
                         data = f.read()
                     self._log_pos = size
@@ -844,8 +1337,10 @@ class App:
                         self.msg_queue.put(line)
             if alive:
                 self.root.after(800, self._tail_log)
+            else:
+                self._log_tail_active = False
         except Exception:
-            pass
+            self._log_tail_active = False
 
     def _drain_queue(self):
         try:
@@ -854,11 +1349,136 @@ class App:
                 item = self.msg_queue.get_nowait()
                 if item is _DIAG_DONE:      # 诊断/校准子进程结束 → 恢复界面
                     self._after_diag()
+                elif isinstance(item, tuple) and item[:1] == ("trust-candidates",):
+                    self._finish_trust_detection(item[1], item[2])
+                elif isinstance(item, tuple) and item[:1] == ("calibration-preview",):
+                    self._calibration_preview = item[1]
                 else:
                     self.info(item)
         except queue.Empty:
             pass
         self.root.after(150, self._drain_queue)
+
+    def detect_trusted_client(self):
+        if getattr(self, "_trust_scan_running", False):
+            return
+        self._trust_scan_running = True
+        self.btn_trust_client.configure(state="disabled", text="正在检查签名…")
+        self.var_trust_status.set("正在查找可见的 aTrust 窗口并核验发布者签名。")
+
+        def run():
+            try:
+                candidates = discover_signed_sangfor_clients(self.cfg)
+                self.msg_queue.put(("trust-candidates", candidates, None))
+            except Exception as exc:
+                self.msg_queue.put(("trust-candidates", [], str(exc)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _finish_trust_detection(self, candidates, error):
+        self._trust_scan_running = False
+        self.btn_trust_client.configure(state="normal", text="检测并绑定客户端")
+        if error:
+            self.var_trust_status.set("客户端检查失败。")
+            messagebox.showerror("客户端检查失败", error, parent=self.root)
+            return
+        if not candidates:
+            self.var_trust_status.set("未找到可核验签名的可见客户端。")
+            messagebox.showinfo("未找到可信客户端",
+                "请先打开 aTrust 登录窗口；检测只接受有效的 Sangfor Technologies Inc. 数字签名。",
+                parent=self.root)
+            return
+        if len(candidates) != 1:
+            details = "\n\n".join("路径：%s\n签名：%s" % (item["path"], item["signer"])
+                                    for item in candidates)
+            self.var_trust_status.set("检测到多个已签名客户端，请仅保留一个登录窗口后重试。")
+            messagebox.showinfo("检测到多个客户端", details, parent=self.root)
+            return
+        candidate = candidates[0]
+        prompt = ("Windows 已验证该程序具有有效签名。\n\n发布者：%s\n完整路径：\n%s\n\n"
+                  "确认将自动登录信任范围绑定到此完整路径吗？"
+                  % (candidate["signer"], candidate["path"]))
+        if not messagebox.askyesno("确认客户端身份", prompt, parent=self.root):
+            self.var_trust_status.set("未更改客户端信任范围。")
+            return
+        if self._dirty and not self.save(quiet=True):
+            return
+        previous = self.var_trusted_path.get()
+        self.var_trusted_path.set(candidate["path"])
+        if not self.save(quiet=True):
+            self.var_trusted_path.set(previous)
+            self.var_trust_status.set("保存失败，客户端信任范围未更改。")
+            return
+        self.var_trust_status.set("已绑定 Windows 验证的 Sangfor 签名客户端。")
+        self.info("已确认并绑定可信客户端路径：%s" % candidate["path"])
+
+    def _build_diagnostic_report(self):
+        """Create an explicitly exportable report with credentials and user paths removed."""
+        try:
+            cfg = load_config()
+            config_state = "valid"
+            enabled = bool(cfg.get("enabled", True))
+            username = str(cfg.get("username", ""))
+            trusted_path = cfg.get("trusted_executable_path", "")
+        except Exception as exc:
+            config_state = "invalid (%s)" % type(exc).__name__
+            enabled = None
+            username = ""
+            trusted_path = ""
+            cfg = {}
+        home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+        log_text = self.log.get("1.0", "end-1c")
+        secrets = [username, self.var_pass.get()]
+        secrets.extend(cfg.get(key, "") for key in ("password", "password_b64", "password_dpapi"))
+        try:
+            secrets.append(get_password(cfg))
+        except (ValueError, TypeError):
+            pass
+        for secret in sorted((str(value) for value in secrets if value), key=len, reverse=True):
+            log_text = log_text.replace(secret, "<redacted>")
+        if home and home != os.path.normcase(os.path.abspath(os.sep)):
+            log_text = re.sub(re.escape(home), "%USERPROFILE%", log_text, flags=re.I)
+        log_text = re.sub(
+            r'''(?i)(password(?:_b64|_dpapi)?["']?\s*[=:]\s*["']?)[^\s,;"']+''',
+            r"\1<redacted>", log_text)
+        log_text = re.sub(r'''(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"'<>|]*''',
+                          "<local-path>", log_text)
+        recent_logs = log_text.splitlines()[-250:]
+        masked_account = ""
+        if username:
+            masked_account = username[:2] + "***" + username[-2:] if len(username) > 4 else "***"
+        listener_pid = external_monitor_pid()
+        return {
+            "schema_version": 1,
+            "application_version": APP_VERSION,
+            "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "platform": {"system": sys.platform, "release": platform.release(),
+                         "python": "%d.%d" % sys.version_info[:2]},
+            "installation": {"version": APP_VERSION},
+            "configuration": {"validity": config_state, "automatic_login_enabled": enabled,
+                               "account": masked_account,
+                               "trusted_client_bound": bool(trusted_path),
+                               "trusted_client_name": os.path.basename(trusted_path) if trusted_path else ""},
+            "listener": {"running": bool(listener_pid),
+                         "pid": listener_pid if listener_pid else None},
+            "startup_enabled": bool(autostart_enabled()),
+            "recent_logs": recent_logs,
+        }
+
+    def export_diagnostic_report(self):
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="导出脱敏诊断报告", defaultextension=".json",
+            initialfile="aTrust-diagnostics.json", filetypes=(("JSON 文件", "*.json"),))
+        if not path:
+            return
+        try:
+            report = self._build_diagnostic_report()
+            with open(path, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump(report, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+            self.info("已导出脱敏诊断报告（含最近 250 行日志，不含凭据与完整本机路径）")
+        except Exception as exc:
+            messagebox.showerror("导出诊断报告失败", type(exc).__name__, parent=self.root)
 
     def test_page(self):
         self.run_diag("--test", "检测登录页")
@@ -869,7 +1489,34 @@ class App:
     def run_calibrate(self):
         self.info("提示：坐标校准时本界面会自动隐藏（避免挡住 aTrust 登录页、"
                   "或被误当成校准对象），结束后自动恢复，过程约需十几秒…")
-        self.run_diag("--calibrate", "坐标校准", timeout=300)
+        self.run_diag("--calibrate-preview", "坐标校准预览", timeout=300)
+
+    def _queue_diag_output(self, lines):
+        for line in lines:
+            if line.startswith("ATRUST_CALIBRATION="):
+                self.msg_queue.put(("calibration-preview", json.loads(line.split("=", 1)[1])))
+            else:
+                self.msg_queue.put(line)
+
+    def _confirm_calibration_preview(self, preview):
+        try:
+            fresh = load_config()
+            proposed = dict(fresh, coords=preview["coords"],
+                            login_button_color=preview["login_button_color"])
+            validate_config(proposed)
+            details = "\n".join("%s: %s" % (key, value)
+                                for key, value in proposed["coords"].items())
+            if not messagebox.askyesno("确认校准结果", details + "\n\n保存这些坐标和按钮颜色吗？",
+                                       parent=self.root):
+                self.info("校准预览已取消，原配置保留。")
+                return
+            # Merge only calibration fields into the latest on-disk config.
+            fresh = load_config()
+            fresh.update(coords=proposed["coords"], login_button_color=proposed["login_button_color"])
+            self.cfg = write_config(CONFIG_PATH, fresh)
+            self.info("校准坐标已确认并保存。")
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            messagebox.showerror("校准结果未保存", type(exc).__name__, parent=self.root)
 
     def run_diag(self, arg, title, timeout=180):
         """图形化运行主程序的诊断模式，输出统一显示到日志框。
@@ -884,58 +1531,138 @@ class App:
         if not self.save(quiet=True):
             return
         self._diag_running = True
+        self._show_page("activity")
+        self._calibration_preview = None
+        self._diag_cancel.clear()
         for button in (self.btn_test, self.btn_doctor, self.btn_calibrate):
             button.configure(state="disabled")
-        self.root.withdraw()
+        self.btn_cancel_diag.configure(state="normal", text="取消任务")
+        self.btn_cancel_diag.grid(row=0, column=2, sticky="w", padx=(12, 0))
+        # Minimize rather than withdraw so users can restore the window from
+        # the taskbar and cancel a long-running calibration or doctor task.
+        self.root.iconify()
 
         def run():
-            cmd, err = monitor_command([arg])
-            if not cmd:
-                self.msg_queue.put(err)
-                self.msg_queue.put(_DIAG_DONE)
-                return
-            self.msg_queue.put("--- %s ---" % title)
             try:
+                cmd, err = monitor_command([arg])
+                if not cmd:
+                    self.msg_queue.put(err)
+                    return
+                self.msg_queue.put("--- %s ---" % title)
                 if FROZEN:
                     try:
                         before = os.path.getsize(LOG_FILE) if os.path.exists(LOG_FILE) else 0
                     except Exception:
                         before = 0
-                    try:
-                        spawn_noconsole(cmd, cwd=SCRIPT_DIR).wait(timeout=timeout)
-                    except subprocess.TimeoutExpired:
-                        self.msg_queue.put("（超过 %d 秒未结束，已放弃等待；完整输出见 atrust.log）" % timeout)
-                        self.msg_queue.put(_DIAG_DONE)
-                        return
+                    proc = spawn_noconsole(cmd, cwd=SCRIPT_DIR)
+                    self._set_diag_process(proc)
+                    state, _output = self._wait_diag_process(proc, timeout)
+                    if state != "finished":
+                        self.msg_queue.put("诊断任务已取消" if state == "cancelled" else
+                                           "诊断任务超过 %d 秒，已终止子进程" % timeout)
+                    else:
+                        self.msg_queue.put("--- %s 结束（退出码 %s）---" %
+                                           (title, proc.returncode))
                     try:
                         size = os.path.getsize(LOG_FILE) if os.path.exists(LOG_FILE) else 0
-                        if size > before:
+                        if state == "finished" and size > before:
                             with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
                                 f.seek(before)
-                                for line in f.read().splitlines():
-                                    self.msg_queue.put(line)
-                        else:
+                                self._queue_diag_output(f.read().splitlines())
+                        elif state == "finished":
                             self.msg_queue.put("（日志无新增内容）")
                     except Exception as e:
                         self.msg_queue.put("读取日志失败: %s" % e)
                 else:
-                    out = subprocess.run(
+                    proc = subprocess.Popen(
                         cmd,
-                        cwd=SCRIPT_DIR, capture_output=True, text=True,
+                        cwd=SCRIPT_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                         encoding="utf-8", errors="replace",
                         env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-                        creationflags=NO_WINDOW, timeout=timeout)
-                    for line in (out.stdout or "").splitlines():
-                        self.msg_queue.put(line)
-                    if out.returncode != 0 and out.stderr:
-                        self.msg_queue.put(out.stderr)
-                self.msg_queue.put("--- %s 结束 ---" % title)
+                        creationflags=NO_WINDOW)
+                    self._set_diag_process(proc)
+                    state, output = self._wait_diag_process(proc, timeout, capture=True)
+                    self._queue_diag_output(output.splitlines())
+                    if state != "finished":
+                        self.msg_queue.put("诊断任务已取消" if state == "cancelled" else
+                                           "诊断任务超过 %d 秒，已终止子进程" % timeout)
+                    else:
+                        self.msg_queue.put("--- %s 结束（退出码 %s）---" %
+                                           (title, proc.returncode))
             except Exception as e:
                 self.msg_queue.put("执行失败: %s" % e)
             finally:
+                self._set_diag_process(None)
+                # The worker is the only producer of the completion marker.
                 self.msg_queue.put(_DIAG_DONE)
 
         threading.Thread(target=run, daemon=True).start()
+
+    def _set_diag_process(self, proc):
+        with self._diag_lock:
+            self._diag_proc = proc
+
+    def _stop_diag_process(self, proc):
+        if proc.poll() is not None:
+            return
+        if FROZEN:
+            try:
+                stop_descendant_processes(proc.pid, MAIN_EXE)
+            except OSError as exc:
+                self.msg_queue.put("诊断子进程身份核验/清理失败（%s）" % type(exc).__name__)
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.msg_queue.put("子进程未能在强制结束后退出，请检查任务进程")
+
+    def _wait_diag_process(self, proc, timeout, capture=False):
+        deadline = time.monotonic() + max(0, timeout)
+        state = "finished"
+        while proc.poll() is None:
+            if self._diag_cancel.is_set():
+                state = "cancelled"
+                break
+            if time.monotonic() >= deadline:
+                state = "timeout"
+                break
+            if capture:
+                try:
+                    proc.communicate(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                time.sleep(0.1)
+        if state != "finished":
+            self._stop_diag_process(proc)
+        output = ""
+        if capture:
+            try:
+                output = proc.communicate(timeout=2)[0] or ""
+            except subprocess.TimeoutExpired:
+                self._stop_diag_process(proc)
+                try:
+                    output = proc.communicate(timeout=2)[0] or ""
+                except subprocess.TimeoutExpired:
+                    output = ""
+        return state, output
+
+    def cancel_diag(self):
+        if not self._diag_running:
+            return
+        self._diag_cancel.set()
+        self.btn_cancel_diag.configure(state="disabled", text="正在取消…")
+        self.info("正在结束诊断子进程…")
 
     def _after_diag(self):
         """诊断/校准子进程结束：恢复界面 + 从磁盘刷新坐标输入框。
@@ -948,20 +1675,38 @@ class App:
         except Exception:
             pass
         self._diag_running = False
+        preview = getattr(self, "_calibration_preview", None)
+        self._calibration_preview = None
+        if preview is not None and not self._diag_cancel.is_set():
+            self._confirm_calibration_preview(preview)
+        self.btn_cancel_diag.grid_forget()
+        self.btn_cancel_diag.configure(state="normal", text="取消任务")
         for button in (self.btn_test, self.btn_doctor, self.btn_calibrate):
             button.configure(state="normal")
         try:
             fresh = load_config()
-            for key, var in self.coord_vars.items():
-                var.set(", ".join(str(x) for x in fresh["coords"].get(key, [0, 0])))
-            self.var_design.set(", ".join(
-                str(x) for x in fresh["coords"].get("design_size", [1382, 854])))
-            self._refresh_coord_snapshot()
-            self._saved_form_values = self._form_values()
+            saved = list(self._saved_form_values)
+            for key, variable in self.coord_vars.items():
+                value = ", ".join(str(x) for x in fresh["coords"].get(key, [0, 0]))
+                index = self._form_vars.index(variable)
+                if variable.get() == saved[index]:
+                    variable.set(value)
+                    saved[index] = value
+                self._coord_snapshot[key] = value
+            value = ", ".join(str(x) for x in fresh["coords"].get("design_size", [1382, 854]))
+            index = self._form_vars.index(self.var_design)
+            if self.var_design.get() == saved[index]:
+                self.var_design.set(value)
+                saved[index] = value
+            self._coord_snapshot["design_size"] = value
+            self._saved_form_values = tuple(saved)
             self._on_form_change()
             self.info("坐标输入框已按配置文件当前值刷新")
         except Exception:
             pass
+        if self._close_after_diag:
+            self._close_after_diag = False
+            self.on_close()
 
     def toggle_autostart(self):
         enable = bool(self.var_autostart.get())
@@ -988,9 +1733,24 @@ class App:
         os.startfile(SCRIPT_DIR)
 
     def open_probe(self):
-        """坐标探针：实时显示鼠标坐标与像素色，可记录到各输入框"""
+        """倒计时取点，按当前基准尺寸记录客户区坐标。"""
+        existing = getattr(self, "_probe_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
         win = ctk.CTkToplevel(self.root)
+        self._probe_window = win
+        def cancel_callbacks(event):
+            if event.widget is win:
+                for name in ("_probe_tick", "_probe_capture", "_probe_icon"):
+                    identifier = getattr(win, name, None)
+                    if identifier:
+                        win.after_cancel(identifier)
+        win.bind("<Destroy>", cancel_callbacks, add="+")
         win.title("坐标探针")
+        icon = _window_icon_path()
+        if icon:
+            win._probe_icon = win.after(250, lambda: win.iconbitmap(icon) if win.winfo_exists() else None)
         win.resizable(False, False)
         win.configure(fg_color=C_BG)
         win.attributes("-topmost", True)
@@ -1016,12 +1776,13 @@ class App:
                           button_color=C_GRAY_BTN_HOVER,
                           button_hover_color=C_PRIMARY).pack(side="left")
 
-        ctk.CTkButton(win, text="记录当前位置", width=130, height=32, font=self.font_body,
-                      fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
-                      command=lambda: self._probe_record(var_target, win)).grid(
-            row=3, column=0, columnspan=2, pady=(10, 4))
-        ctk.CTkLabel(win, text="注意：这里记录的是屏幕坐标，需在同一窗口位置下使用",
-                     font=self.font_small, text_color=C_HINT).grid(
+        status = tk.StringVar(master=win, value="点击后有 3 秒时间，将鼠标移到 aTrust 目标控件。")
+        button = ctk.CTkButton(win, text="3 秒后记录", width=150, height=34, font=self.font_body,
+                              fg_color=C_PRIMARY, hover_color=C_PRIMARY_HOVER,
+                              command=lambda: self._probe_record(var_target.get(), win, button, status))
+        button.grid(row=3, column=0, columnspan=2, pady=(10, 4))
+        ctk.CTkLabel(win, textvariable=status, wraplength=380, justify="left",
+                     font=self.font_small, text_color=C_SUB).grid(
             row=4, column=0, columnspan=2, pady=(2, 16))
 
         def tick():
@@ -1033,14 +1794,29 @@ class App:
                 var_px.set("像素: %s" % (pixel_at(x, y),))
             except Exception:
                 pass
-            win.after(120, tick)
+            win._probe_tick = win.after(120, tick)
 
         tick()
 
-    def _probe_record(self, var_target, win):
-        x, y = cursor_pos()
-        self.coord_vars[var_target.get()].set("%d, %d" % (x, y))
-        self.info("已记录 %s = (%d, %d)，记得点「保存配置」" % (var_target.get(), x, y))
+    def _probe_record(self, target, win, button, status, remaining=3):
+        if not win.winfo_exists():
+            return
+        if remaining:
+            button.configure(state="disabled", text="%d 秒后记录…" % remaining)
+            status.set("请将鼠标移到 aTrust 目标控件，保持不动。")
+            win._probe_capture = win.after(
+                1000, lambda: self._probe_record(target, win, button, status, remaining - 1))
+            return
+        try:
+            design = self._parse_pair(self.var_design.get(), "基准尺寸")
+            x, y = probe_design_point(self.cfg, cursor_pos(), design)
+            self.coord_vars[target].set("%d, %d" % (x, y))
+            status.set("已记录窗口内坐标 (%d, %d)，请保存配置。" % (x, y))
+            self.info("已记录 %s = (%d, %d)，记得点「保存配置」" % (target, x, y))
+        except (ValueError, OSError) as exc:
+            status.set("记录失败：%s" % exc)
+        finally:
+            button.configure(state="normal", text="3 秒后记录")
 
     def info(self, msg):
         at_bottom = self.log.yview()[1] >= 0.99
@@ -1060,6 +1836,12 @@ class App:
         self.log.configure(state="disabled")
 
     def on_close(self):
+        self._hide_log_menu()
+        if self._diag_running:
+            self._close_after_diag = True
+            self.cancel_diag()
+            self.info("诊断任务结束后将关闭配置窗口")
+            return
         if self._dirty:
             answer = messagebox.askyesnocancel(
                 "保存修改", "配置有未保存的修改，是否保存后关闭？", parent=self.root)
@@ -1098,6 +1880,7 @@ class App:
 
 
 def main():
+    prepare_process("app", manage_dpi=False)
     write_pid()
     ctk.set_appearance_mode("light")
     ctk.set_default_color_theme("blue")
@@ -1120,9 +1903,9 @@ def main():
     scale = ctk.ScalingTracker.get_window_scaling(root)
     available_w = max(1, int((root.winfo_screenwidth() - 48) / scale))
     available_h = max(1, int((root.winfo_screenheight() - 96) / scale))
-    root.minsize(min(720, available_w), min(520, available_h))
-    w = min(860, available_w)
-    h = min(850, available_h)
+    root.minsize(min(760, available_w), min(540, available_h))
+    w = min(840, available_w)
+    h = min(620, available_h)
     root.geometry("%dx%d" % (w, h))
     root.protocol("WM_DELETE_WINDOW", app.on_close)
     root.mainloop()

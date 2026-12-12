@@ -20,13 +20,15 @@ import sys
 import threading
 import tempfile
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 import winreg
 
 from process_control import stop_processes_in_directory
+from app_metadata import APP_NAME, APP_VERSION, LEGACY_APP_NAMES
+from setup_installer import shortcut_points_to
+from desktop_ui import (WizardShell, ScrollArea, dialogs as messagebox,
+                        prepare_process, installed_icon_name)
 
-APP_NAME = "aTrust 自动登录助手"
-APP_VERSION = "1.2.0"
 UNINSTALL_REG = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\aTrustAutoLogin"
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "aTrustAutoLogin"
@@ -37,7 +39,7 @@ KEEP_SELF = "uninstall.exe"
 OWNED_FILES = (
     "atrust_autologin.exe", "config_gui.exe", "config_cli.exe",
     "atrust.pid", "atrust.pid.identity", "config_gui.pid", "atrust.log", "atrust.log.1",
-)
+) + ((installed_icon_name(),) if installed_icon_name() else ())
 
 
 def installation_target():
@@ -78,25 +80,48 @@ def stop_all(target, progress=None):
                                 ("atrust_autologin.exe", "config_gui.exe", "config_cli.exe"))
 
 
-def cleanup_registry(progress=None):
+def _same_path(left, right):
+    return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
+
+
+def _startup_points_to(command, target):
+    if not isinstance(command, str):
+        return False
+    command = command.strip()
+    if command.startswith('"'):
+        executable, closing, _arguments = command[1:].partition('"')
+        if not closing:
+            return False
+    else:
+        executable = command.split(None, 1)[0] if command else ""
+    return bool(executable) and _same_path(executable, os.path.join(target, "atrust_autologin.exe"))
+
+
+def cleanup_registry(target, progress=None):
     if progress:
         progress(30, "清除开机自启与卸载注册项…")
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0,
-                            winreg.KEY_SET_VALUE) as k:
-            winreg.DeleteValue(k, RUN_VALUE_NAME)
-    except OSError:
+                            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as k:
+            command = winreg.QueryValueEx(k, RUN_VALUE_NAME)[0]
+            if _startup_points_to(command, target):
+                winreg.DeleteValue(k, RUN_VALUE_NAME)
+    except FileNotFoundError:
         pass
     try:
-        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG)
-    except OSError:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG) as k:
+            location = winreg.QueryValueEx(k, "InstallLocation")[0]
+        if isinstance(location, str) and _same_path(location, target):
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG)
+    except FileNotFoundError:
         pass
 
 
 def cleanup_shortcuts(target, progress=None):
     if progress:
         progress(45, "删除快捷方式…")
-    names = [APP_NAME + ".lnk", "卸载 " + APP_NAME + ".lnk"]
+    names = [prefix + name + ".lnk" for name in (APP_NAME, *LEGACY_APP_NAMES)
+             for prefix in ("", "卸载 ")]
     for folder in (shell_folder("Desktop"), shell_folder("Programs"),
                    os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")):
         if not folder:
@@ -104,7 +129,11 @@ def cleanup_shortcuts(target, progress=None):
         for n in names:
             try:
                 p = os.path.join(folder, n)
-                if os.path.exists(p):
+                executable = "uninstall.exe" if n.startswith("卸载 ") else "config_gui.exe"
+                owned = os.path.exists(p) and shortcut_points_to(p, os.path.join(target, executable))
+                if not owned and os.path.exists(p) and not n.startswith("卸载 "):
+                    owned = shortcut_points_to(p, os.path.join(target, "atrust_autologin.exe"))
+                if owned:
                     os.remove(p)
             except OSError:
                 pass
@@ -146,7 +175,7 @@ def do_uninstall(target, delete_config, progress=None):
     if os.path.normcase(os.path.realpath(target)) != os.path.normcase(expected):
         raise RuntimeError("卸载目标与当前卸载程序目录不一致。")
     stop_all(target, progress)
-    cleanup_registry(progress)
+    cleanup_registry(target, progress)
     cleanup_shortcuts(target, progress)
     remove_files(target, delete_config, progress)
     if progress:
@@ -171,76 +200,112 @@ def uninstall_silent():
 # ---------------- 图形界面 ----------------
 
 class Dialog:
-    BG = "#f5f6f8"
-
     def __init__(self, root):
         self.root = root
         self.target = installation_target()
         self.delete_config = tk.BooleanVar(value=True)
         self.msg_queue = queue.Queue()
+        self._uninstalling = False
+        self.error = tk.StringVar(value="")
+        self.shell = WizardShell(root, "卸载登录助手", "按你的需要，清理程序或保留设置。",
+                                 ("确认范围", "卸载程序", "完成"), APP_VERSION, kind="uninstall")
+        px = self.shell.px
+        self.page_main = ScrollArea(self.shell.page_host, px)
+        card = self.shell.card(self.page_main.content, "将移除的内容")
+        self._label(card, "后台监听、配置程序、快捷方式和开机启动项。\n"
+                    "只卸载登录助手，不会卸载 aTrust 客户端。", 1)
+        self._label(card, "安装位置\n" + self.target, 2, pady=px(16))
+        options = self.shell.card(self.page_main.content, "账号与偏好设置", 1)
+        self.check_config = ttk.Checkbutton(options, text="同时删除账号与偏好设置",
+                          variable=self.delete_config, style="Suite.TCheckbutton")
+        self.check_config.grid(row=1,column=0,sticky="w")
+        self._label(options, "包含已保存的加密密码和窗口坐标。\n取消勾选可保留配置，重新安装后继续使用。", 2)
+        ttk.Label(self.page_main.content,textvariable=self.error, style="Suite.TLabel",
+                  foreground="#C24140",wraplength=px(420)).grid(row=2,column=0,sticky="ew")
+        self.page_progress = ScrollArea(self.shell.page_host, px)
+        progress_card = self.shell.card(self.page_progress.content,"正在清理登录助手")
+        self.bar = ttk.Progressbar(progress_card,maximum=100,style="Suite.Horizontal.TProgressbar")
+        self.bar.grid(row=1,column=0,sticky="ew",pady=px(16))
+        self.var_prog = tk.StringVar(value="准备卸载…")
+        ttk.Label(progress_card,textvariable=self.var_prog,style="Muted.Card.TLabel",
+                  wraplength=px(420)).grid(row=2,column=0,sticky="ew")
+        self.page_done = ScrollArea(self.shell.page_host,px)
+        done_card = self.shell.card(self.page_done.content,"清理完成")
+        self.var_done = tk.StringVar(value="")
+        ttk.Label(done_card,textvariable=self.var_done,style="Muted.Card.TLabel",
+                  wraplength=px(420)).grid(row=1,column=0,sticky="ew")
+        self.btn_cancel=ttk.Button(self.shell.actions,text="取消",style="Secondary.TButton",command=self._on_close)
+        self.btn_cancel.grid(row=0,column=1,padx=(0,px(10)))
+        self.btn=ttk.Button(self.shell.actions,text="卸载助手",style="Danger.TButton",command=self._confirm)
+        self.btn.grid(row=0,column=2)
+        self.shell.show_page(self.page_main,0)
+        self.shell.status.set("关闭窗口即可取消")
+        root.protocol("WM_DELETE_WINDOW",self._on_close)
+        root.after(150,self._drain)
 
-        root.title("卸载 %s" % APP_NAME)
-        root.resizable(False, False)
-        root.configure(bg=self.BG)
-        root.geometry("520x300")
-
-        ttk.Label(root, text="卸载 %s" % APP_NAME,
-                  font=("Microsoft YaHei UI", 13, "bold")).pack(
-            anchor="w", padx=24, pady=(20, 2))
-        ttk.Label(root, text="安装目录：%s" % self.target, foreground="#6b7280",
-                  wraplength=470, justify="left").pack(anchor="w", padx=24, pady=2)
-        ttk.Label(root, text="将停止后台监听、删除程序文件与快捷方式，\n"
-                             "并从系统「应用和功能」中移除本软件。",
-                  wraplength=470, justify="left").pack(anchor="w", padx=24, pady=(6, 4))
-        ttk.Checkbutton(root, text="同时删除配置文件 config.json（内含账号密码，建议删除）",
-                        variable=self.delete_config).pack(anchor="w", padx=24, pady=6)
-
-        self.btn = ttk.Button(root, text="卸载", command=self._confirm)
-        self.btn.pack(pady=8)
-
-        self.bar = ttk.Progressbar(root, length=460, maximum=100)
-        self.var_prog = tk.StringVar(value="")
-        ttk.Label(root, textvariable=self.var_prog, foreground="#6b7280").pack(
-            anchor="w", padx=24, pady=4)
-        root.after(150, self._drain)
+    def _label(self,parent,text,row,pady=0):
+        label=ttk.Label(parent,text=text,style="Muted.Card.TLabel",wraplength=self.shell.px(420),justify="left")
+        label.grid(row=row,column=0,sticky="ew",pady=pady)
+        label.bind("<Configure>",lambda event: label.configure(wraplength=max(1,event.width)))
 
     def _confirm(self):
-        if messagebox.askyesno("确认卸载",
-                               "确定要卸载 %s 吗？\n\n安装目录：%s"
-                               % (APP_NAME, self.target)):
-            self.btn.configure(state="disabled")
-            delete_config = bool(self.delete_config.get())
-            threading.Thread(target=self._worker, args=(delete_config,), daemon=True).start()
+        if self._uninstalling:
+            return
+        description = "账号和已保存的密码会一并删除。" if self.delete_config.get() else "账号与偏好设置会保留。"
+        if not messagebox.askyesno("确认卸载登录助手", "将停止后台监听并移除登录助手。\n"+description,
+                                   parent=self.root, yes_label="确认卸载", danger=True):
+            return
+        self._uninstalling=True
+        self.error.set("")
+        self.shell.show_page(self.page_progress,1)
+        self.shell.title.configure(text="正在卸载")
+        self.btn.configure(state="disabled",text="卸载中…")
+        self.btn_cancel.configure(state="disabled")
+        self.shell.status.set("请等待清理完成")
+        threading.Thread(target=self._worker,args=(bool(self.delete_config.get()),),daemon=True).start()
 
-    def _worker(self, delete_config):
+    def _worker(self,delete_config):
         try:
-            do_uninstall(self.target, delete_config,
-                         lambda p, m: self.msg_queue.put(("p", p, m)))
-            self.msg_queue.put(("done", None, None))
-        except Exception as e:
-            self.msg_queue.put(("err", None, str(e)))
+            do_uninstall(self.target,delete_config,lambda p,m:self.msg_queue.put(("p",p,m)))
+            self.msg_queue.put(("done",None,None))
+        except Exception as exc:
+            self.msg_queue.put(("err",None,str(exc)))
 
     def _drain(self):
         try:
-            while True:
-                kind, a, b = self.msg_queue.get_nowait()
-                if kind == "p":
-                    self.bar["value"] = a
-                    self.var_prog.set("%d%%  %s" % (a, b or ""))
-                elif kind == "done":
-                    messagebox.showinfo(
-                        "卸载完成",
-                        "%s 已卸载。\n\n残余文件会在本窗口关闭后自动清理。"
-                        % APP_NAME)
-                    self.root.destroy()
-                    return
-                elif kind == "err":
-                    messagebox.showerror("卸载失败", b)
-                    self.btn.configure(state="normal")
+            for _ in range(100):
+                kind,a,b=self.msg_queue.get_nowait()
+                if kind=="p":
+                    self.bar["value"]=a
+                    self.var_prog.set("%d%%  %s" % (a,b or ""))
+                elif kind=="done":
+                    self._uninstalling=False
+                    self.shell.title.configure(text="卸载完成")
+                    self.shell.subtitle.configure(text="感谢使用，再见。")
+                    self.var_done.set("程序、后台监听与快捷方式已移除。\n"+
+                        ("账号与偏好设置已删除。" if self.delete_config.get() else "账号与偏好设置已保留。")+
+                        "\n\n关闭此窗口后，卸载程序会完成最后的清理。")
+                    self.shell.show_page(self.page_done,2)
+                    self.btn_cancel.grid_remove()
+                    self.btn.configure(state="normal",text="完成",style="Primary.TButton",command=self.root.destroy)
+                    self.shell.status.set("已完成清理")
+                elif kind=="err":
+                    self._uninstalling=False
+                    self.error.set("卸载未完成："+b)
+                    self.shell.show_page(self.page_main,0)
+                    self.shell.title.configure(text="卸载未完成")
+                    self.btn.configure(state="normal",text="重试卸载")
+                    self.btn_cancel.configure(state="normal")
+                    self.shell.status.set("请检查文件权限后重试")
         except queue.Empty:
             pass
-        if self.root.winfo_exists():
-            self.root.after(150, self._drain)
+        self.root.after(150,self._drain)
+
+    def _on_close(self):
+        if self._uninstalling:
+            self.shell.status.set("正在清理程序，请等待卸载完成。")
+            return
+        self.root.destroy()
 
     def run(self):
         self.root.mainloop()
@@ -252,12 +317,8 @@ def main():
         return 1
     if is_silent():
         sys.exit(uninstall_silent())
+    prepare_process("uninstall")
     root = tk.Tk()
-    try:
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
     Dialog(root).run()
 
 

@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
-"""生成 app_icon.ico（16/32/48，蓝底白色对勾）与 5 个 exe 的 PyInstaller 版本信息文件。
-纯标准库：ICO = BITMAPINFOHEADER + BGRA 像素 + AND 掩码。"""
+"""生成 5 个 exe 的 PyInstaller 版本信息文件。
+套件图标由 gen_icon.py 统一生成，此脚本保留旧图标辅助函数供兼容。"""
 import math
 import os
 import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from app_metadata import APP_NAME, APP_VERSION
 
 BUILD = os.path.dirname(os.path.abspath(__file__))
 
@@ -98,8 +102,8 @@ def write_ico(path, sizes=(16, 32, 48)):
 VS_TEMPLATE = '''# -*- coding: utf-8 -*-
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 2, 0, 0),
-    prodvers=(1, 2, 0, 0),
+    filevers=%(version_tuple)s,
+    prodvers=%(version_tuple)s,
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -112,12 +116,12 @@ VSVersionInfo(
       StringTable('080404b0', [
         StringStruct('CompanyName', 'aTrust AutoLogin Tool'),
         StringStruct('FileDescription', '%(desc)s'),
-        StringStruct('FileVersion', '1.2.0.0'),
+        StringStruct('FileVersion', '%(version)s.0'),
         StringStruct('InternalName', '%(name)s'),
         StringStruct('LegalCopyright', ''),
         StringStruct('OriginalFilename', '%(name)s.exe'),
-        StringStruct('ProductName', 'aTrust AutoLogin'),
-        StringStruct('ProductVersion', '1.2.0.0')
+        StringStruct('ProductName', '%(product)s'),
+        StringStruct('ProductVersion', '%(version)s.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
@@ -126,16 +130,18 @@ VSVersionInfo(
 '''
 
 EXES = [
-    ("atrust_autologin", "aTrust 自动登录助手 · 后台监听（无窗口）"),
-    ("config_gui", "aTrust 自动登录助手 · 配置界面"),
-    ("config_cli", "aTrust 自动登录助手 · 命令行配置器"),
-    ("uninstall", "aTrust 自动登录助手 · 卸载程序"),
-    ("aTrustAutoLogin_Setup", "aTrust 自动登录助手 · 安装向导"),
+    ("atrust_autologin", APP_NAME + " · 后台监听（无窗口）"),
+    ("config_gui", APP_NAME + " · 配置界面"),
+    ("config_cli", APP_NAME + " · 命令行配置器"),
+    ("uninstall", APP_NAME + " · 卸载程序"),
+    ("aTrustAutoLogin_Setup", APP_NAME + " · 安装向导"),
 ]
 
-# 图标改由 gen_icon.py 生成（Tabler 盾牌渐变底），此处不再覆盖
+# 图标由 gen_icon.py 生成（原创套件标识），此处不覆盖
 for name, desc in EXES:
     p = os.path.join(BUILD, "version_%s.txt" % name)
     with open(p, "w", encoding="utf-8") as f:
-        f.write(VS_TEMPLATE % {"desc": desc, "name": name})
+        f.write(VS_TEMPLATE % {"desc": desc, "name": name, "product": APP_NAME,
+                               "version": APP_VERSION,
+                               "version_tuple": tuple(map(int, APP_VERSION.split("."))) + (0,)})
     print("version:", p)

@@ -17,6 +17,7 @@ import warnings
 import io
 import os
 import sys
+from app_metadata import APP_NAME
 
 from config_store import (ConfigError, CredentialError, get_password, read_config,
                           save_config as write_config, set_password)
@@ -73,13 +74,8 @@ DEFAULTS = {
     "search_radius": 160,
     "max_button_area": 60000,
     "max_screenshots_per_sec": 2,
-    "max_detects_per_minute": 20,
-    "min_detect_interval": 2.0,
-    "cheap_check_first": True,
-    "watch_object_show": False,
-    "search_radius": 160,
-    "max_button_area": 60000,
     "startup_delay": 0,
+    "auto_resume_at": 0,
 }
 
 
@@ -309,7 +305,7 @@ def main():
     while True:
         show_status(cfg)
         print("\n" + "=" * 58)
-        print("  aTrust 自动登录助手 · 命令行配置")
+        print("  %s · 命令行配置" % APP_NAME)
         print("=" * 58)
         print("  1) 设置账号和密码")
         print("  2) 高级参数")

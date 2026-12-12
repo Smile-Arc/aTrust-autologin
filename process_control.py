@@ -92,3 +92,62 @@ def stop_processes_in_directory(target, names):
     finally:
         api.CloseHandle(snapshot)
     return stopped
+
+
+def program_running(target, name):
+    """Read-only check used to preserve the listener state across an upgrade."""
+    expected = _normalized(os.path.join(target, name))
+    api = _kernel32()
+    snapshot = api.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise OSError("无法枚举进程")
+    try:
+        entry = _ProcessEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = api.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() == name.lower():
+                handle = api.OpenProcess(0x1000, False, int(entry.th32ProcessID))
+                if not handle:
+                    raise OSError("无法核验现有监听状态")
+                try:
+                    image = ctypes.create_unicode_buffer(32768)
+                    size = wt.DWORD(len(image))
+                    if not api.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
+                        raise OSError("无法读取现有监听路径")
+                    if _normalized(image.value) == expected:
+                        return True
+                finally:
+                    api.CloseHandle(handle)
+            ok = api.Process32NextW(snapshot, ctypes.byref(entry))
+        return False
+    finally:
+        api.CloseHandle(snapshot)
+
+
+def stop_descendant_processes(parent_pid, expected_path):
+    """Stop verified descendants of a diagnostic bootloader, never other listeners."""
+    api = _kernel32()
+    snapshot = api.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise OSError("无法枚举诊断子进程")
+    entries = []
+    try:
+        entry = _ProcessEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = api.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            entries.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID)))
+            ok = api.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        api.CloseHandle(snapshot)
+    descendants = []
+    parents = {parent_pid}
+    while parents:
+        children = {pid for pid, parent in entries if parent in parents and pid not in descendants}
+        if not children:
+            break
+        descendants.extend(children)
+        parents = children
+    return [pid for pid in reversed(descendants)
+            if _stop_matching_process(api, pid, expected_path)]

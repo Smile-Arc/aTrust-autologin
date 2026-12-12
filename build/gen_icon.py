@@ -1,70 +1,77 @@
 # -*- coding: utf-8 -*-
-"""v1.2.0 新图标：Tabler Icons (MIT) shield-check-filled 白色 glyph
-叠在渐变圆角底上，生成多尺寸 ICO + 256px PNG（GUI 窗口图标用）。"""
-import io
+"""Generate the original suite mark and matching Windows icons (Pillow only)."""
 from pathlib import Path
-
 from PIL import Image, ImageDraw
 
-S = 1024          # 画布（4x 超采样后 256 输出基准）
-SS = 4            # 超采样
-BIG = S * SS
-
-GRAD_TOP = (37, 99, 235)      # #2563EB 蓝
-GRAD_BOT = (14, 165, 233)     # #0EA5E9 青
-
-
-def rounded_mask(size, radius):
-    m = Image.new("L", (size, size), 0)
-    d = ImageDraw.Draw(m)
-    d.rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=255)
-    return m
-
-
-# 1) 渐变圆角底
-img = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
-grad = Image.new("RGBA", (BIG, BIG))
-gd = ImageDraw.Draw(grad)
-for y in range(BIG):
-    t = y / (BIG - 1)
-    c = tuple(int(GRAD_TOP[i] + (GRAD_BOT[i] - GRAD_TOP[i]) * t) for i in range(3)) + (255,)
-    gd.line([(0, y), (BIG, y)], fill=c)
-mask = rounded_mask(BIG, int(BIG * 0.22))
-img.paste(grad, (0, 0), mask)
-
-# 2) 顶部高光（上半透明白，柔和质感）
-hl = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
-hd = ImageDraw.Draw(hl)
-hd.rounded_rectangle([0, 0, BIG - 1, BIG // 2], radius=int(BIG * 0.22),
-                     fill=(255, 255, 255, 26))
-img = Image.alpha_composite(img, Image.composite(hl, Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0)), mask))
-
-# 3) 白色盾牌 glyph（Tabler shield-check-filled，MIT；api.iconify.design 对 urllib 无 UA 返回 403，
-#    改用 curl 预下载到本地的 shield_white.svg）
 BUILD = Path(__file__).resolve().parent
-SVG_PATH = BUILD / "shield_white.svg"
-with open(SVG_PATH, "rb") as f:
-    raw = f.read()
-from svglib.svglib import svg2rlg
-from reportlab.graphics import renderPM
-drawing = svg2rlg(io.BytesIO(raw))
-# 黑底渲染 → 白 glyph 落在黑底上；用亮度通道作 alpha，得到带透明的白色 glyph
-png = renderPM.drawToString(drawing, fmt="PNG", dpi=72, bg=0x000000)
-glyph_rgb = Image.open(io.BytesIO(png)).convert("L")
-glyph_full = Image.new("RGBA", glyph_rgb.size, (255, 255, 255, 0))
-glyph_full.putalpha(glyph_rgb)
+SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
-# 居中叠加，占 68%
-gw = int(BIG * 0.68)
-gh = int(glyph_full.height * gw / glyph_full.width)
-glyph = glyph_full.resize((gw, gh), Image.LANCZOS)
-img.alpha_composite(glyph, ((BIG - gw) // 2, (BIG - gh) // 2))
 
-# 4) 缩到 256（高质量）再出多尺寸
-base = img.resize((256, 256), Image.LANCZOS)
-base.save(BUILD / "app_icon_256.png")
-sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-base.save(BUILD / "app_icon.ico", sizes=sizes)
-import os
-print("app_icon.ico:", os.path.getsize(BUILD / "app_icon.ico"), "bytes")
-print("app_icon_256.png:", os.path.getsize(BUILD / "app_icon_256.png"), "bytes")
+def cubic(start, a, b, end):
+    return [tuple((1-t)**3*start[i] + 3*(1-t)**2*t*a[i]
+                  + 3*(1-t)*t*t*b[i] + t**3*end[i] for i in (0, 1))
+            for t in (index / 24 for index in range(25))]
+
+
+def draw_mark(kind="app"):
+    scale = 4
+    size = 256 * scale
+    image = Image.new("RGBA", (size, size))
+    background = Image.new("RGBA", image.size)
+    draw = ImageDraw.Draw(background)
+    for y in range(size):
+        t = y / (size - 1)
+        color = tuple(round(a + (b-a)*t) for a, b in zip((17, 158, 139), (5, 93, 88)))
+        draw.line((0, y, size, y), fill=(*color, 255))
+    mask = Image.new("L", image.size)
+    ImageDraw.Draw(mask).rounded_rectangle((8*scale, 8*scale, 248*scale, 248*scale),
+                                           radius=56*scale, fill=255)
+    image.paste(background, (0, 0), mask)
+    draw = ImageDraw.Draw(image)
+    def stroke(points, color="white", width=11):
+        points = [(round(x*scale), round(y*scale)) for x, y in points]
+        draw.line(points, fill=color, width=width*scale, joint="curve")
+        radius = width*scale / 2
+        for x, y in (points[0], points[-1]):
+            draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill=color)
+    shield = [(128, 48), (189, 70), (189, 124)]
+    shield += cubic((189, 124), (189, 166), (160, 190), (128, 210))
+    shield += cubic((128, 210), (96, 190), (67, 166), (67, 124))
+    shield += [(67, 70), (128, 48)]
+    stroke(shield)
+    stroke([(99, 125), (119, 145), (158, 103)], width=13)
+    draw.ellipse((188*scale, 43*scale, 210*scale, 65*scale), fill="#E4C882")
+    if kind != "app":
+        draw.rounded_rectangle((157*scale, 157*scale, 245*scale, 245*scale),
+                               radius=25*scale, fill="#FFFFFF")
+        if kind == "setup":
+            stroke([(201, 178), (201, 217)], "#087F72", 8)
+            stroke([(185, 202), (201, 218), (217, 202)], "#087F72", 8)
+        else:
+            stroke([(183, 201), (219, 201)], "#B84743", 9)
+    return image.resize((256, 256), Image.Resampling.LANCZOS)
+
+
+def main():
+    for kind in ("app", "setup", "uninstall"):
+        image = draw_mark(kind)
+        image.save(BUILD / (kind + "_icon.ico"), sizes=[(n, n) for n in SIZES])
+        if kind == "app":
+            for size in (64, 96, 128, 256):
+                image.resize((size, size), Image.Resampling.LANCZOS).save(
+                    BUILD / ("app_icon_%d.png" % size))
+    svg = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<defs><linearGradient id="teal" x2="0" y2="1"><stop stop-color="#119E8B"/>
+<stop offset="1" stop-color="#055D58"/></linearGradient></defs>
+<rect x="8" y="8" width="240" height="240" rx="56" fill="url(#teal)"/>
+<path d="M128 48 189 70V124C189 166 160 190 128 210C96 190 67 166 67 124V70Z"
+fill="none" stroke="white" stroke-width="11" stroke-linejoin="round"/>
+<path d="m99 125 20 20 39-42" fill="none" stroke="white" stroke-width="13"
+stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="199" cy="54" r="11" fill="#E4C882"/></svg>'''
+    (BUILD / "app_mark.svg").write_text(svg, encoding="utf-8")
+    print("Generated original app, setup and uninstall icons at %s" % BUILD)
+
+
+if __name__ == "__main__":
+    main()
